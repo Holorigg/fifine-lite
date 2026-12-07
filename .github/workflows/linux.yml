@@ -36,6 +36,11 @@ jobs:
             ldd /usr/bin/fifine-lite
             exit 1
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fifine-lite-linux-x64
+          path: dist/linux/
+          if-no-files-found: error
       - name: Launch the installed app under X11 without a tray
         run: |
           dbus-run-session -- xvfb-run -a bash -e <<'BASH'
@@ -107,7 +112,7 @@ jobs:
           export SLINT_BACKEND=winit-software
           weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 >/tmp/fifine-weston.log 2>&1 &
           compositor=$!
-          trap 'kill "$compositor" ${app:+"$app"} 2>/dev/null || true; cat /tmp/fifine-weston.log /tmp/fifine-wayland.log' EXIT
+          trap 'result=$?; kill "$compositor" ${app:+"$app"} 2>/dev/null || true; if ((result)); then cat /tmp/fifine-weston.log /tmp/fifine-wayland.log; fi' EXIT
           for attempt in {1..50}; do
             if [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then break; fi
             sleep 0.1
@@ -116,14 +121,10 @@ jobs:
           WAYLAND_DEBUG=client fifine-lite >/tmp/fifine-wayland.log 2>&1 &
           app=$!
           for attempt in {1..50}; do
-            if rg -q 'set_title\("FIFINE Lite"\)' /tmp/fifine-wayland.log; then break; fi
+            if grep -Eq 'wl_surface@[0-9]+\.enter\(wl_output@' /tmp/fifine-wayland.log; then break; fi
             sleep 0.1
           done
-          rg -q 'set_title\("FIFINE Lite"\)' /tmp/fifine-wayland.log
+          grep -Fq 'set_title("FIFINE Lite")' /tmp/fifine-wayland.log
+          grep -Eq 'wl_surface@[0-9]+\.enter\(wl_output@' /tmp/fifine-wayland.log
           kill -0 "$app"
           BASH
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fifine-lite-linux-x64
-          path: dist/linux/
-          if-no-files-found: error
