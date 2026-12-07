@@ -48,6 +48,9 @@ msgstr "Цвет"
 msgid "Connected"
 msgstr "Подключён"
 
+msgid "Detected"
+msgstr "Обнаружен"
+
 msgid "Delete"
 msgstr "Удалить"
 

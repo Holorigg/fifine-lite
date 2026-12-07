@@ -443,12 +443,21 @@ pub fn spawn_device(
                 }
             }
             let Some(device) = &open else {
+                level.set_target(None, false);
                 if matches!(command, Some(WriteCommand::Quit(_))) {
                     break;
                 }
                 continue;
             };
             let profile = device.info.profile;
+            let other_mics = present.iter().filter(|found| {
+                !found.info.profile.is_boom_arm() && found.info.key != device.info.key
+            });
+            let same_model = other_mics.clone().any(|found| found.info.profile == profile);
+            level.set_target(
+                (!profile.is_boom_arm() && !same_model).then_some(profile),
+                other_mics.count() == 0,
+            );
 
             let mut show_frame = |frame: &Frame| -> Result<(), Failure> {
                 if profile.leds == 0 || profile.is_boom_arm() {
@@ -512,6 +521,7 @@ pub fn spawn_device(
                 Err(Failure::Rejected(problem)) => emit(DeviceEvent::Rejected(problem)),
                 Err(Failure::Io) => {
                     open = None;
+                    level.set_target(None, false);
                     custom_held = false;
                     missing_reported = true;
                     next_scan = Instant::now() + RESCAN;
@@ -519,6 +529,7 @@ pub fn spawn_device(
                 }
             }
         }
+        level.set_target(None, false);
     });
     (sender, handle)
 }

@@ -2,6 +2,7 @@
 //!
 //! Capture runs only while someone asks for it (the visible level meter or the
 //! voice-reactive light), because Windows shows "microphone in use" while it is open.
+use crate::profile::{PROFILES, Profile};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::{
     Arc, Mutex,
@@ -17,14 +18,66 @@ pub enum Consumer {
     Light = 1,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct CaptureTarget {
+    profile: &'static Profile,
+    allow_generic: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InputName {
+    Other,
+    Fifine,
+    Model(&'static Profile),
+}
+
+fn input_name(name: &str) -> InputName {
+    let words: Vec<_> = name.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if !words.iter().any(|word| word.eq_ignore_ascii_case("fifine")) {
+        return InputName::Other;
+    }
+    PROFILES.iter()
+        .filter(|profile| !profile.is_boom_arm())
+        .filter(|profile| {
+            let model = profile.name.split_ascii_whitespace();
+            let word_count = model.clone().count();
+            words.iter().any(|word| word.eq_ignore_ascii_case(profile.id))
+                || words.windows(word_count).any(|window| {
+                    window.iter().zip(model.clone()).all(|(word, part)| word.eq_ignore_ascii_case(part))
+                })
+        })
+        .max_by_key(|profile| profile.name.len())
+        .map_or(InputName::Fifine, InputName::Model)
+}
+
+fn select_input(target: CaptureTarget, inputs: impl IntoIterator<Item = InputName>) -> Option<usize> {
+    let mut exact = None;
+    let mut fifine = None;
+    let mut fifine_count = 0;
+    for (index, input) in inputs.into_iter().enumerate() {
+        if input == InputName::Other {
+            continue;
+        }
+        fifine_count += 1;
+        if input == InputName::Model(target.profile) && exact.replace(index).is_some() {
+            return None;
+        }
+        if input == InputName::Fifine {
+            fifine = Some(index);
+        }
+    }
+    exact.or_else(|| fifine.filter(|_| target.allow_generic && fifine_count == 1))
+}
+
 #[derive(Clone)]
 pub struct LevelMonitor {
     /// Peak level 0–1 (linear), stored as f32 bits; decays smoothly between buffers.
     peak: Arc<AtomicU32>,
     wanted: Arc<[AtomicBool; 2]>,
     active: Arc<AtomicBool>,
-    /// Model name to look for among the recording devices, e.g. "AM8 Pro".
-    model: Arc<Mutex<String>>,
+    target: Arc<Mutex<Option<CaptureTarget>>>,
 }
 
 impl LevelMonitor {
@@ -33,7 +86,7 @@ impl LevelMonitor {
             peak: Arc::new(AtomicU32::new(0f32.to_bits())),
             wanted: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
             active: Arc::new(AtomicBool::new(false)),
-            model: Arc::new(Mutex::new(String::new())),
+            target: Arc::default(),
         };
         let worker = monitor.clone();
         thread::Builder::new()
@@ -47,14 +100,19 @@ impl LevelMonitor {
         self.wanted[consumer as usize].store(wanted, Ordering::Relaxed);
     }
 
-    /// Chooses which microphone to listen to (takes effect the next time capture opens).
-    pub fn set_model(&self, name: &str) {
-        *self.model.lock().unwrap() = name.to_owned();
+    /// Chooses the microphone to capture. A generic FIFINE input requires a single HID microphone.
+    pub(crate) fn set_target(&self, profile: Option<&'static Profile>, allow_generic: bool) {
+        let next = profile.map(|profile| CaptureTarget { profile, allow_generic });
+        let mut target = self.target.lock().unwrap();
+        if *target != next {
+            *target = next;
+            self.active.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Linear peak 0–1.
     pub fn peak(&self) -> f32 {
-        f32::from_bits(self.peak.load(Ordering::Relaxed))
+        if self.capturing() { f32::from_bits(self.peak.load(Ordering::Relaxed)) } else { 0.0 }
     }
 
     /// Peak in dBFS, floored at -60.
@@ -74,20 +132,23 @@ impl LevelMonitor {
 
     fn run(self) {
         loop {
-            if !self.any_wanted() {
+            let target = *self.target.lock().unwrap();
+            let Some(target) = target.filter(|_| self.any_wanted()) else {
                 thread::sleep(Duration::from_millis(200));
                 continue;
-            }
-            let model = self.model.lock().unwrap().clone();
+            };
             let healthy = Arc::new(AtomicBool::new(true));
-            match self.open_stream(&model, healthy.clone()) {
+            match self.open_stream(target, healthy.clone()) {
                 Ok(stream) => {
-                    self.active.store(true, Ordering::Relaxed);
-                    while self.any_wanted() && healthy.load(Ordering::Relaxed) && *self.model.lock().unwrap() == model {
+                    {
+                        let current = self.target.lock().unwrap();
+                        self.active.store(*current == Some(target), Ordering::Relaxed);
+                    }
+                    while self.capturing() && self.any_wanted() && healthy.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(100));
                     }
-                    drop(stream);
                     self.active.store(false, Ordering::Relaxed);
+                    drop(stream);
                     self.peak.store(0f32.to_bits(), Ordering::Relaxed);
                     if !healthy.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(300));
@@ -99,27 +160,33 @@ impl LevelMonitor {
         }
     }
 
-    fn open_stream(&self, model: &str, healthy: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+    fn open_stream(&self, target: CaptureTarget, healthy: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
-        let named = |needle: &str| {
-            let needle = needle.to_lowercase();
-            host.input_devices().ok()?.find(|device| {
+        let (names, mut devices): (Vec<_>, Vec<_>) = host.input_devices()
+            .map_err(|error| error.to_string())?
+            .filter_map(|device| {
+                let description = device.description().ok()?;
                 #[cfg(target_os = "linux")]
-                if device.id().is_ok_and(|id| id.to_string().ends_with(".monitor")) {
-                    return false;
-                }
-                device.description().is_ok_and(|description| description.name().to_lowercase().contains(&needle))
+                let name = {
+                    let id = device.id().ok()?;
+                    if id.id().ends_with(".monitor") {
+                        return None;
+                    }
+                    // CPAL lists the physical ALSA PCM twice, plus named aliases from hints.
+                    // Keep the numeric plughw entry for each actual capture device.
+                    if host.id() == cpal::HostId::Alsa {
+                        let card = id.id().strip_prefix("plughw:CARD=")?.split_once(',')?.0;
+                        card.parse::<u32>().ok()?;
+                    }
+                    input_name(&format!("{} {}", description.name(), id.id()))
+                };
+                #[cfg(windows)]
+                let name = input_name(description.name());
+                Some((name, device))
             })
-        };
-        // PulseAudio device names may use underscores where the model name has spaces.
-        let device = (!model.is_empty())
-            .then(|| named(&format!("fifine {model}")).or_else(|| named(&format!("fifine_{}", model.replace(' ', "_")))))
-            .flatten()
-            .or_else(|| named("fifine"));
-        #[cfg(windows)]
-        let device = device.or_else(|| host.default_input_device());
-        let device = device
-            .ok_or("no FIFINE input device")?;
+            .unzip();
+        let index = select_input(target, names).ok_or("no unambiguous FIFINE input device")?;
+        let device = devices.swap_remove(index);
         let supported = device.default_input_config().map_err(|e| e.to_string())?;
         let config = supported.config();
         let peak = self.peak.clone();
@@ -167,5 +234,41 @@ impl LevelMonitor {
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
         Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::by_id;
+
+    fn select(model: &str, allow_generic: bool, names: &[&str]) -> Option<usize> {
+        let target = CaptureTarget { profile: by_id(model).unwrap(), allow_generic };
+        select_input(target, names.iter().map(|name| input_name(name)))
+    }
+
+    #[test]
+    fn matches_the_selected_model_in_either_order() {
+        let pro = "Microphone (FIFINE AM8 Pro)";
+        let am8 = "Microphone (FIFINE AM8)";
+        assert_eq!(select("am8", false, &[pro, am8]), Some(1));
+        assert_eq!(select("am8pro", false, &[pro, am8]), Some(0));
+        assert_eq!(select("am8", false, &[am8, pro]), Some(0));
+        assert_eq!(select("am8pro", false, &[am8, pro]), Some(1));
+        assert_eq!(select("am8pro", false, &["usb-FIFINE_AM8_Pro-00"]), Some(0));
+        assert_eq!(select("am8", true, &[pro]), None);
+        assert_eq!(select("am8", true, &["Internal Microphone"]), None);
+    }
+
+    #[test]
+    fn generic_inputs_require_an_unambiguous_match() {
+        let generic = "Microphone (FIFINE Microphone)";
+        let pro = "Microphone (FIFINE AM8 Pro)";
+        assert_eq!(select("am8", true, &["Internal Microphone", generic]), Some(1));
+        assert_eq!(select("am8", false, &[generic]), None);
+        assert_eq!(select("am8", true, &[generic, generic]), None);
+        assert_eq!(select("am8", true, &[generic, pro]), None);
+        assert_eq!(select("am8pro", false, &[generic, pro]), Some(1));
+        assert_eq!(select("am8pro", false, &[pro, pro]), None);
     }
 }

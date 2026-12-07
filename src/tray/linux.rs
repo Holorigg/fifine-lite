@@ -5,6 +5,7 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, OfflineReason, ToolTip};
 use slint::Weak;
+use std::cell::Cell;
 use std::sync::{
     Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
@@ -30,7 +31,7 @@ static MUTED_ICON: LazyLock<Icon> =
 struct TrayItem {
     ui: Weak<AppWindow>,
     online: Arc<AtomicBool>,
-    muted: bool,
+    mute: Option<bool>,
 }
 
 impl ksni::Tray for TrayItem {
@@ -47,16 +48,16 @@ impl ksni::Tray for TrayItem {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![if self.muted { MUTED_ICON.clone() } else { NORMAL_ICON.clone() }]
+        vec![if self.mute == Some(true) { MUTED_ICON.clone() } else { NORMAL_ICON.clone() }]
     }
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: "FIFINE Lite".into(),
-            description: if self.muted {
-                tr("Microphone muted", "Микрофон выключен")
-            } else {
-                tr("Microphone on", "Микрофон включён")
+            description: match self.mute {
+                Some(true) => tr("Microphone muted", "Микрофон выключен"),
+                Some(false) => tr("Microphone on", "Микрофон включён"),
+                None => "",
             }.into(),
             ..Default::default()
         }
@@ -69,12 +70,13 @@ impl ksni::Tray for TrayItem {
             ..Default::default()
         }.into();
 
-        vec![
-            item(tr("Open", "Открыть"), Action::Open),
-            item(tr("Mute / unmute microphone", "Вкл / выкл микрофон"), Action::Mute),
-            MenuItem::Separator,
-            item(tr("Quit", "Выход"), Action::Quit),
-        ]
+        let mut menu = vec![item(tr("Open", "Открыть"), Action::Open)];
+        if self.mute.is_some() {
+            menu.push(item(tr("Mute / unmute microphone", "Вкл / выкл микрофон"), Action::Mute));
+        }
+        menu.push(MenuItem::Separator);
+        menu.push(item(tr("Quit", "Выход"), Action::Quit));
+        menu
     }
 
     fn watcher_online(&self) {
@@ -90,13 +92,14 @@ impl ksni::Tray for TrayItem {
 pub struct Tray {
     handle: Handle<TrayItem>,
     online: Arc<AtomicBool>,
+    mute: Cell<Option<bool>>,
 }
 
 impl Tray {
     pub fn new(ui: Weak<AppWindow>) -> Result<Self, Box<dyn std::error::Error>> {
         let online = Arc::new(AtomicBool::new(true));
-        let handle = TrayItem { ui, online: online.clone(), muted: false }.spawn()?;
-        Ok(Self { handle, online })
+        let handle = TrayItem { ui, online: online.clone(), mute: None }.spawn()?;
+        Ok(Self { handle, online, mute: Cell::new(None) })
     }
 
     pub fn is_available(&self) -> bool {
@@ -107,7 +110,29 @@ impl Tray {
         self.handle.update(|_| {});
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        self.handle.update(|item| item.muted = muted);
+    pub fn set_mute_state(&self, mute: Option<bool>) {
+        if self.mute.replace(mute) != mute {
+            self.handle.update(|item| item.mute = mute);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksni::Tray as _;
+
+    #[test]
+    fn menu_and_icon_follow_mute_availability() {
+        let mut item = TrayItem { ui: Weak::default(), online: Arc::default(), mute: None };
+        for mute in [None, Some(true), None, Some(false), None] {
+            item.mute = mute;
+            let tooltip = item.tool_tip();
+            let expected_icon = if mute == Some(true) { &*MUTED_ICON } else { &*NORMAL_ICON };
+            assert_eq!(item.icon_pixmap()[0].data, expected_icon.data);
+            assert_eq!(tooltip.title, "FIFINE Lite");
+            assert_eq!(tooltip.description.is_empty(), mute.is_none());
+            assert_eq!(item.menu().len(), if mute.is_some() { 4 } else { 3 });
+        }
     }
 }

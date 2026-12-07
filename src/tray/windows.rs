@@ -13,12 +13,12 @@ pub struct Tray {
     open: MenuItem,
     mute: MenuItem,
     quit: MenuItem,
-    muted: std::cell::Cell<bool>,
+    mute_state: std::cell::Cell<Option<bool>>,
 }
 impl Tray {
     pub fn new(ui: Weak<AppWindow>) -> Result<Self, Box<dyn std::error::Error>> {
         let open = MenuItem::new("", true, None);
-        let mute = MenuItem::new("", true, None);
+        let mute = MenuItem::new("", false, None);
         let quit = MenuItem::new("", true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &mute, &PredefinedMenuItem::separator(), &quit])?;
@@ -50,7 +50,7 @@ impl Tray {
             }
         }));
 
-        let tray = Self { icon, open, mute, quit, muted: Default::default() };
+        let tray = Self { icon, open, mute, quit, mute_state: Default::default() };
         tray.retranslate();
         Ok(tray)
     }
@@ -64,20 +64,28 @@ impl Tray {
         self.open.set_text(tr("Open", "Открыть"));
         self.mute.set_text(tr("Mute / unmute microphone", "Вкл / выкл микрофон"));
         self.quit.set_text(tr("Quit", "Выход"));
-        self.set_muted(self.muted.get());
+        self.update_tooltip();
     }
 
     /// Swaps the tray icon and tooltip to match the microphone mute state.
     /// Resource 1 is the normal icon, resource 2 the muted one (see build.rs).
-    pub fn set_muted(&self, muted: bool) {
-        self.muted.set(muted);
-        if let Ok(icon) = Icon::from_resource(if muted { 2 } else { 1 }, None) {
+    pub fn set_mute_state(&self, mute: Option<bool>) {
+        if self.mute_state.replace(mute) == mute {
+            return;
+        }
+        self.mute.set_enabled(mute.is_some());
+        if let Ok(icon) = Icon::from_resource(if mute == Some(true) { 2 } else { 1 }, None) {
             let _ = self.icon.set_icon(Some(icon));
         }
-        let _ = self.icon.set_tooltip(Some(if muted {
-            tr("FIFINE Lite — microphone muted", "FIFINE Lite — микрофон выключен")
-        } else {
-            tr("FIFINE Lite — microphone on", "FIFINE Lite — микрофон включён")
-        }));
+        self.update_tooltip();
+    }
+
+    fn update_tooltip(&self) {
+        let text = match self.mute_state.get() {
+            Some(true) => tr("FIFINE Lite — microphone muted", "FIFINE Lite — микрофон выключен"),
+            Some(false) => tr("FIFINE Lite — microphone on", "FIFINE Lite — микрофон включён"),
+            None => "FIFINE Lite",
+        };
+        let _ = self.icon.set_tooltip(Some(text));
     }
 }

@@ -99,8 +99,47 @@ fn problem_text(problem: &Problem) -> String {
 }
 
 impl App {
+    fn new(
+        ui: &AppWindow,
+        writer: Sender<WriteCommand>,
+        settings: AppSettings,
+        level: LevelMonitor,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let last_profile = profile::by_id(&settings.last_model).unwrap_or(&PROFILES[0]);
+        Ok(Self {
+            ui: ui.as_weak(),
+            writer,
+            settings: Rc::new(RefCell::new(settings)),
+            editor: Arc::new(Mutex::new(EqEditor::new()?)),
+            profile: Cell::new(last_profile),
+            devices: RefCell::default(),
+            picked: Cell::new(false),
+            problem: RefCell::default(),
+            leds: RefCell::default(),
+            ring: Rc::new(slint::VecModel::default()),
+            last_write: Cell::new(None),
+            frozen: Cell::new(false),
+            level,
+            tray: RefCell::default(),
+        })
+    }
+
     fn tray_available(&self) -> bool {
         self.tray.borrow().as_ref().is_some_and(|tray| tray.is_available())
+    }
+
+    fn show_connection_problem(&self, ui: &AppWindow, problem: Option<Problem>) {
+        ui.set_device_unsupported(problem == Some(Problem::UnsupportedAm8));
+        *self.problem.borrow_mut() = problem;
+        self.refresh_device_status(ui);
+    }
+
+    fn refresh_device_status(&self, ui: &AppWindow) {
+        let status = match &*self.problem.borrow() {
+            Some(problem) => problem_text(problem),
+            None => tr("Looking for a FIFINE device…", "Поиск устройства FIFINE…").to_owned(),
+        };
+        ui.set_device_status(status.into());
     }
 
     fn send(&self, command: WriteCommand) {
@@ -167,9 +206,6 @@ impl App {
     /// Lays the controls out for a model and loads that model's lighting choices.
     fn show_profile(&self, ui: &AppWindow, profile: &'static Profile) {
         self.profile.set(profile);
-        if !profile.is_boom_arm() {
-            self.level.set_model(profile.name);
-        }
         let (codes, layout) = (&profile.codes, profile.layout.as_ref());
         ui.set_device_name(profile.name.into());
         ui.set_experimental(!profile.verified);
@@ -240,17 +276,18 @@ impl App {
     fn on_state(&self, ui: &AppWindow, state: DeviceState) {
         let profile = self.profile.get();
         let just_connected = !ui.get_device_ready();
+        if just_connected || self.settled() {
+            if let Some(muted) = state.mic_mute {
+                ui.set_mic_muted(muted);
+            }
+        }
         ui.set_device_ready(true);
-        *self.problem.borrow_mut() = None;
         if self.settled() {
             if let Some(on) = state.light_on {
                 ui.set_light_on(on);
             }
             if let Some(level) = state.noise {
                 ui.set_noise_level(i32::from(level.min(profile.noise_levels)));
-            }
-            if let Some(muted) = state.mic_mute {
-                ui.set_mic_muted(muted);
             }
             if let Some(voice) = state.voice {
                 ui.set_voice_index(if voice < 2 { 0 } else { i32::from(voice - 1) });
@@ -336,10 +373,8 @@ impl App {
                 if !device.supported {
                     ui.set_experimental(false);
                     ui.set_has_mute(false);
-                    let problem = Problem::UnsupportedAm8;
-                    ui.set_device_status(problem_text(&problem).into());
-                    *self.problem.borrow_mut() = Some(problem);
                 }
+                self.show_connection_problem(&ui, (!device.supported).then_some(Problem::UnsupportedAm8));
                 let index = self.devices.borrow().iter().position(|other| other.key == device.key);
                 ui.set_device_index(index.map_or(0, |index| index as i32));
                 if device.supported && self.settings.borrow().last_model != device.profile.id {
@@ -351,8 +386,7 @@ impl App {
             DeviceEvent::Disconnected(problem) => {
                 ui.set_device_ready(false);
                 ui.set_eq_ready(false);
-                ui.set_device_status(problem_text(&problem).into());
-                *self.problem.borrow_mut() = Some(problem);
+                self.show_connection_problem(&ui, Some(problem));
                 // The microphone may come back with other settings; read the EQ again.
                 self.editor.lock().unwrap().forget_device();
             }
@@ -367,11 +401,7 @@ impl App {
         let _ = slint::select_bundled_translation(if russian { "ru" } else { "en" });
         self.show_effect_names(ui);
         eq_ui::refresh(ui, &self.editor.lock().unwrap());
-        let status = match &*self.problem.borrow() {
-            Some(problem) => problem_text(problem),
-            None => tr("Looking for a FIFINE device…", "Поиск устройства FIFINE…").to_owned(),
-        };
-        ui.set_device_status(status.into());
+        self.refresh_device_status(ui);
         if let Some(tray) = &*self.tray.borrow() {
             tray.retranslate();
         }
@@ -417,26 +447,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         device_writer.clone()
     };
 
-    let last_profile = profile::by_id(&settings.last_model).unwrap_or(&PROFILES[0]);
-    let app = Rc::new(App {
-        ui: ui.as_weak(),
-        writer: writer.clone(),
-        settings: Rc::new(RefCell::new(settings)),
-        editor: Arc::new(Mutex::new(EqEditor::new()?)),
-        profile: Cell::new(last_profile),
-        devices: RefCell::default(),
-        picked: Cell::new(false),
-        problem: RefCell::default(),
-        leds: RefCell::default(),
-        ring: Rc::new(slint::VecModel::default()),
-        last_write: Cell::new(None),
-        frozen: Cell::new(false),
-        level,
-        tray: RefCell::default(),
-    });
+    let app = Rc::new(App::new(&ui, writer.clone(), settings, level)?);
 
     ui.set_ring_colors(slint::ModelRc::from(app.ring.clone()));
-    app.show_profile(&ui, last_profile);
+    app.show_profile(&ui, app.profile.get());
     wire_settings(&ui, &app);
     eq_ui::wire(&ui, app.editor.clone(), writer);
     wire_lighting(&ui, &app);
@@ -629,8 +643,9 @@ fn wire_window_lifecycle(
     });
 
     if let Some(tray) = tray {
-        tray.set_muted(ui.get_mic_muted());
-        ui.on_mute_state_changed(move |muted| tray.set_muted(muted));
+        ui.on_mute_state_changed(move |available, muted| {
+            tray.set_mute_state(available.then_some(muted));
+        });
     }
 
     // Restore the window on a second launch or when its tray host disappears.
@@ -818,4 +833,51 @@ fn app_in_foreground(_: &AppWindow) -> bool {
 fn app_in_foreground(ui: &AppWindow) -> bool {
     use slint::winit_030::WinitWindowAccessor;
     ui.window().with_winit_window(|window| window.has_focus()).unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn unsupported_am8_status_clears_on_unplug_and_supported_connection() {
+    use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer};
+
+    struct TestPlatform;
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(software_renderer::MinimalSoftwareWindow::new(software_renderer::RepaintBufferType::NewBuffer))
+        }
+    }
+
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let ui = AppWindow::new().unwrap();
+    let (writer, _) = mpsc::channel();
+    let settings = AppSettings { last_model: "am8pro".into(), language: Language::English, ..Default::default() };
+    let app = App::new(&ui, writer, settings, LevelMonitor::spawn()).unwrap();
+    let am8 = DeviceInfo { key: "am8".into(), profile: profile::by_id("am8").unwrap(), supported: false };
+    let pro = DeviceInfo { key: "am8pro".into(), profile: &PROFILES[0], supported: true };
+
+    app.apply_language(&ui);
+    assert!(!ui.get_device_unsupported());
+    app.on_device_event(DeviceEvent::Unsupported(am8.clone()));
+    assert!(ui.get_device_unsupported());
+    assert!(!ui.get_device_ready());
+    assert!(!ui.get_has_mute());
+    assert!(ui.get_device_status().contains("firmware 1.00"));
+    app.settings.borrow_mut().language = Language::Russian;
+    app.apply_language(&ui);
+    assert!(ui.get_device_status().contains("прошивкой 1.00"));
+
+    app.on_device_event(DeviceEvent::Disconnected(Problem::NotFound));
+    assert!(!ui.get_device_unsupported());
+    assert!(!ui.get_device_ready());
+    assert!(!ui.get_device_status().contains("1.00"));
+
+    app.on_device_event(DeviceEvent::Unsupported(am8));
+    app.on_device_event(DeviceEvent::Connected(pro));
+    assert!(!ui.get_device_unsupported());
+    assert!(!ui.get_device_status().contains("1.00"));
+    assert!(!ui.get_device_ready());
+    app.on_device_event(DeviceEvent::State(DeviceState { mic_mute: Some(true), ..Default::default() }));
+    assert!(ui.get_device_ready());
+    assert!(ui.get_has_mute());
+    assert!(ui.get_mic_muted());
 }

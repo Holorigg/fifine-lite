@@ -987,6 +987,7 @@ export component AppWindow inherits Window {
     // Shown only while the microphone is not answering.
     in property <string> device-status;
     in-out property <bool> device-ready: false;
+    in property <bool> device-unsupported: false;
     in-out property <bool> light-on: false;
     // 0 is off; microphones with several strengths go up to `noise-levels`.
     in-out property <int> noise-level: 0;
@@ -1003,8 +1004,10 @@ export component AppWindow inherits Window {
     in-out property <string> error-message: "";
     callback setting-changed(string, int);
     callback reset-confirmed();
-    callback mute-state-changed(bool);
-    changed mic-muted => { root.mute-state-changed(root.mic-muted); }
+    property <bool> mute-available: root.device-ready && root.has-mute;
+    callback mute-state-changed(bool, bool);
+    changed mute-available => { root.mute-state-changed(root.mute-available, root.mic-muted); }
+    changed mic-muted => { root.mute-state-changed(root.mute-available, root.mic-muted); }
     changed page => { Tip.text = ""; }
 
     // Equalizer
@@ -1166,7 +1169,8 @@ export component AppWindow inherits Window {
                     if !root.sidebar-collapsed : Text {
                         x: 38px;
                         height: parent.height;
-                        text: root.device-ready ? @tr("Connected") : @tr("Not connected");
+                        text: root.device-ready ? @tr("Connected")
+                            : root.device-unsupported ? @tr("Detected") : @tr("Not connected");
                         color: Theme.text-2;
                         font-size: 12px;
                         vertical-alignment: center;
