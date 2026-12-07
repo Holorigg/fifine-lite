@@ -89,6 +89,9 @@ impl LevelMonitor {
                     drop(stream);
                     self.active.store(false, Ordering::Relaxed);
                     self.peak.store(0f32.to_bits(), Ordering::Relaxed);
+                    if !healthy.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(300));
+                    }
                 }
                 // Microphone missing or busy: try again a bit later.
                 Err(_) => thread::sleep(Duration::from_secs(2)),
@@ -100,7 +103,13 @@ impl LevelMonitor {
         let host = cpal::default_host();
         let named = |needle: &str| {
             let needle = needle.to_lowercase();
-            host.input_devices().ok()?.find(|device| device.to_string().to_lowercase().contains(&needle))
+            host.input_devices().ok()?.find(|device| {
+                #[cfg(target_os = "linux")]
+                if device.id().is_ok_and(|id| id.to_string().ends_with(".monitor")) {
+                    return false;
+                }
+                device.description().is_ok_and(|description| description.name().to_lowercase().contains(&needle))
+            })
         };
         // PulseAudio device names may use underscores where the model name has spaces.
         let device = (!model.is_empty())
@@ -132,6 +141,18 @@ impl LevelMonitor {
             cpal::SampleFormat::I16 => device.build_input_stream(
                 config,
                 move |data: &[i16], _: &_| on_samples(&mut data.iter().map(|&s| f32::from(s) / 32768.0)),
+                on_error,
+                None,
+            ),
+            cpal::SampleFormat::I24 => device.build_input_stream(
+                config,
+                move |data: &[cpal::I24], _: &_| on_samples(&mut data.iter().map(|s| s.inner() as f32 / 8_388_608.0)),
+                on_error,
+                None,
+            ),
+            cpal::SampleFormat::U8 => device.build_input_stream(
+                config,
+                move |data: &[u8], _: &_| on_samples(&mut data.iter().map(|&s| (f32::from(s) - 128.0) / 128.0)),
                 on_error,
                 None,
             ),
