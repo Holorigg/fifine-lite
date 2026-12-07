@@ -94,6 +94,10 @@ fn problem_text(problem: &Problem) -> String {
 }
 
 impl App {
+    fn tray_available(&self) -> bool {
+        self.tray.borrow().as_ref().is_some_and(|tray| tray.is_available())
+    }
+
     fn send(&self, command: WriteCommand) {
         if self.writer.send(command).is_ok() {
             self.last_write.set(Some(Instant::now()));
@@ -431,8 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     wire_settings(&ui, &app);
     eq_ui::wire(&ui, app.editor.clone(), writer);
     wire_lighting(&ui, &app);
-    let tray = wire_window_lifecycle(&ui, &app, instance)?;
-    *app.tray.borrow_mut() = Some(tray);
+    let _window_timers = wire_window_lifecycle(&ui, &app, instance);
     app.apply_language(&ui);
     apply_preview(&ui, &app);
     if let Some(arm) = profile::by_id(BM88_PRO_ID) {
@@ -447,7 +450,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         *handler.borrow_mut() = Some(Box::new(move |event| event_app.on_device_event(event)));
     });
 
-    if !start_in_tray {
+    if !start_in_tray || !app.tray_available() {
         ui.show()?;
     }
     // Keep running while the window is hidden in the tray; quit only on an explicit exit.
@@ -533,7 +536,11 @@ fn wire_window_lifecycle(
     ui: &AppWindow,
     app: &Rc<App>,
     instance: single_instance::Instance,
-) -> Result<Rc<tray::Tray>, Box<dyn std::error::Error>> {
+) -> (slint::Timer, slint::Timer) {
+    ui.set_on_linux(cfg!(target_os = "linux"));
+    let tray = tray::Tray::new(ui.as_weak()).ok().map(Rc::new);
+    *app.tray.borrow_mut() = tray.clone();
+    ui.set_tray_available(app.tray_available());
     {
         let settings = app.settings.borrow();
         ui.set_close_action(settings.close_action.index());
@@ -566,10 +573,7 @@ fn wire_window_lifecycle(
             let text = tr("Could not change autostart", "Не удалось изменить автозапуск");
             ui.set_error_message(format!("{text}: {error}").into());
         }
-        if !PREVIEW.load(Ordering::Relaxed) {
-        app_settings::migrate_autostart();
-    }
-    ui.set_autostart(app_settings::autostart_enabled());
+        ui.set_autostart(app_settings::autostart_enabled());
     });
 
     let state = app.clone();
@@ -588,7 +592,7 @@ fn wire_window_lifecycle(
             state.save_settings();
             ui.set_close_action(action.index());
         }
-        if to_tray {
+        if to_tray && state.tray_available() {
             let _ = ui.hide();
         } else {
             let _ = slint::quit_event_loop();
@@ -600,6 +604,10 @@ fn wire_window_lifecycle(
         let Some(ui) = state.ui.upgrade() else {
             return CloseRequestResponse::HideWindow;
         };
+        if !state.tray_available() {
+            let _ = slint::quit_event_loop();
+            return CloseRequestResponse::HideWindow;
+        }
         let action = state.settings.borrow().close_action;
         match action {
             CloseAction::Ask => {
@@ -615,24 +623,24 @@ fn wire_window_lifecycle(
         }
     });
 
-    let tray = Rc::new(tray::Tray::new(ui.as_weak())?);
-    tray.set_muted(ui.get_mic_muted());
-    let mute_tray = tray.clone();
-    ui.on_mute_state_changed(move |muted| mute_tray.set_muted(muted));
+    if let Some(tray) = tray {
+        tray.set_muted(ui.get_mic_muted());
+        ui.on_mute_state_changed(move |muted| tray.set_muted(muted));
+    }
 
-    // A second launch sets a named event; check it a few times a second.
-    let weak = ui.as_weak();
+    // Restore the window on a second launch or when its tray host disappears.
+    let state = app.clone();
     let show_timer = slint::Timer::default();
     show_timer.start(slint::TimerMode::Repeated, Duration::from_millis(400), move || {
-        if instance.show_requested() {
-            if let Some(ui) = weak.upgrade() {
-                tray::show_window(&ui);
-            }
+        let Some(ui) = state.ui.upgrade() else { return };
+        let available = state.tray_available();
+        let lost_tray = ui.get_tray_available() && !available;
+        ui.set_tray_available(available);
+        if instance.show_requested() || (lost_tray && !ui.window().is_visible()) {
+            tray::show_window(&ui);
         }
     });
-    tray.keep(show_timer);
-    tray.keep(wire_tick(app));
-    Ok(tray)
+    (show_timer, wire_tick(app))
 }
 
 /// Feeds the mixer's level meter. Capture is requested only while the mixer page is on

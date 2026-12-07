@@ -55,15 +55,65 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod imp {
-    pub struct Instance;
+    use std::{
+        fs::{File, OpenOptions, TryLockError},
+        os::unix::net::UnixDatagram,
+        path::PathBuf,
+        time::Duration,
+    };
+
+    pub struct Instance {
+        _lock: Option<File>,
+        socket: Option<UnixDatagram>,
+    }
+
     impl Instance {
         pub fn acquire() -> Option<Self> {
-            Some(Self)
+            let Some(directory) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|path| path.is_absolute())
+            else {
+                return Some(Self { _lock: None, socket: None });
+            };
+            let socket = directory.join("fifine-lite.sock");
+            let lock = OpenOptions::new().write(true).create(true).truncate(false)
+                .open(directory.join("fifine-lite.lock"));
+            let lock = match lock {
+                Ok(lock) => lock,
+                Err(_) => return Some(Self { _lock: None, socket: None }),
+            };
+            match lock.try_lock() {
+                Ok(()) => {
+                    // The lock excludes a running copy, so a socket left by a crash is stale.
+                    let _ = std::fs::remove_file(&socket);
+                    let socket = UnixDatagram::bind(socket).and_then(|socket| {
+                        socket.set_nonblocking(true)?;
+                        Ok(socket)
+                    }).ok();
+                    Some(Self { _lock: Some(lock), socket })
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if let Ok(sender) = UnixDatagram::unbound() {
+                        let _ = sender.set_nonblocking(true);
+                        for _ in 0..5 {
+                            if sender.send_to(&[1], &socket).is_ok() { break; }
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                    }
+                    None
+                }
+                Err(_) => Some(Self { _lock: None, socket: None }),
+            }
         }
+
         pub fn show_requested(&self) -> bool {
-            false
+            let Some(socket) = &self.socket else { return false };
+            let mut request = [0];
+            let mut received = false;
+            while socket.recv(&mut request).is_ok() {
+                received = true;
+            }
+            received
         }
     }
 }

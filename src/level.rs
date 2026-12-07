@@ -1,4 +1,4 @@
-//! Microphone input level, captured from the AM8 Pro's Windows audio endpoint.
+//! Microphone input level, captured from the selected FIFINE audio endpoint.
 //!
 //! Capture runs only while someone asks for it (the visible level meter or the
 //! voice-reactive light), because Windows shows "microphone in use" while it is open.
@@ -23,7 +23,7 @@ pub struct LevelMonitor {
     peak: Arc<AtomicU32>,
     wanted: Arc<[AtomicBool; 2]>,
     active: Arc<AtomicBool>,
-    /// Model name to look for among the Windows recording devices, e.g. "AM8 Pro".
+    /// Model name to look for among the recording devices, e.g. "AM8 Pro".
     model: Arc<Mutex<String>>,
 }
 
@@ -78,10 +78,12 @@ impl LevelMonitor {
                 thread::sleep(Duration::from_millis(200));
                 continue;
             }
-            match self.open_stream() {
+            let model = self.model.lock().unwrap().clone();
+            let healthy = Arc::new(AtomicBool::new(true));
+            match self.open_stream(&model, healthy.clone()) {
                 Ok(stream) => {
                     self.active.store(true, Ordering::Relaxed);
-                    while self.any_wanted() {
+                    while self.any_wanted() && healthy.load(Ordering::Relaxed) && *self.model.lock().unwrap() == model {
                         thread::sleep(Duration::from_millis(100));
                     }
                     drop(stream);
@@ -94,20 +96,21 @@ impl LevelMonitor {
         }
     }
 
-    fn open_stream(&self) -> Result<cpal::Stream, String> {
+    fn open_stream(&self, model: &str, healthy: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
-        let model = self.model.lock().unwrap().clone();
         let named = |needle: &str| {
             let needle = needle.to_lowercase();
             host.input_devices().ok()?.find(|device| device.to_string().to_lowercase().contains(&needle))
         };
-        // The selected model first, then any fifine microphone, then whatever Windows uses.
+        // PulseAudio device names may use underscores where the model name has spaces.
         let device = (!model.is_empty())
-            .then(|| named(&format!("fifine {model}")))
+            .then(|| named(&format!("fifine {model}")).or_else(|| named(&format!("fifine_{}", model.replace(' ', "_")))))
             .flatten()
-            .or_else(|| named("fifine"))
-            .or_else(|| host.default_input_device())
-            .ok_or("no input device")?;
+            .or_else(|| named("fifine"));
+        #[cfg(windows)]
+        let device = device.or_else(|| host.default_input_device());
+        let device = device
+            .ok_or("no FIFINE input device")?;
         let supported = device.default_input_config().map_err(|e| e.to_string())?;
         let config = supported.config();
         let peak = self.peak.clone();
@@ -118,7 +121,7 @@ impl LevelMonitor {
             held = if buffer_peak >= held { buffer_peak } else { held * 0.85 + buffer_peak * 0.15 };
             peak.store(held.to_bits(), Ordering::Relaxed);
         };
-        let on_error = |_| {};
+        let on_error = move |_| healthy.store(false, Ordering::Relaxed);
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 config,

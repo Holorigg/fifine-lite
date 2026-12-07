@@ -27,5 +27,8 @@ pub fn system_is_russian() -> bool {
 
 #[cfg(not(windows))]
 pub fn system_is_russian() -> bool {
-    std::env::var("LANG").is_ok_and(|lang| lang.starts_with("ru"))
+    ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|lang| !lang.is_empty())
+        .is_some_and(|lang| lang.split(['_', '-', '.', '@']).next() == Some("ru"))
 }

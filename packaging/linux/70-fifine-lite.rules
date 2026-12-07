@@ -1,0 +1,2 @@
+# Give the active desktop user access to the HID interfaces of supported FIFINE devices.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3142", ATTRS{idProduct}=="01a8|a009|02a9|0a80|a010|0a68|0088", TAG+="uaccess"

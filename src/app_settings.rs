@@ -1,4 +1,4 @@
-//! App preferences stored in %APPDATA%, plus the Windows autostart entry.
+//! Per-user settings and autostart.
 use fifine_lite::light::{LightMode, hsv_to_rgb};
 use fifine_lite::profile::{MAX_LEDS, Profile};
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ impl CloseAction {
     }
 }
 
-/// Interface language. `Auto` follows Windows: Russian there, English everywhere else.
+/// Interface language. `Auto` follows the system locale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Language {
     #[default]
@@ -163,8 +163,20 @@ pub struct AppSettings {
     pub devices: BTreeMap<String, LightSettings>,
 }
 
+#[cfg(windows)]
 fn settings_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join(name))
+}
+
+#[cfg(target_os = "linux")]
+fn config_dir() -> Option<PathBuf> {
+    let absolute_env_path = |key| std::env::var_os(key).map(PathBuf::from).filter(|path| path.is_absolute());
+    absolute_env_path("XDG_CONFIG_HOME").or_else(|| absolute_env_path("HOME").map(|path| path.join(".config")))
+}
+
+#[cfg(target_os = "linux")]
+fn settings_dir(name: &str) -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(name))
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -213,7 +225,7 @@ impl AppSettings {
         if READ_ONLY.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let path = settings_path().ok_or("APPDATA is not set")?;
+        let path = settings_path().ok_or("configuration directory could not be found")?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -277,15 +289,64 @@ mod autostart_impl {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod autostart_impl {
+    use std::{fs, io, path::PathBuf};
+
+    fn path() -> Result<PathBuf, String> {
+        super::config_dir()
+            .map(|dir| dir.join("autostart/io.github.holorigg.FifineLite.desktop"))
+            .ok_or_else(|| "configuration directory could not be found".into())
+    }
+
+    fn desktop_entry(exe: &std::path::Path) -> Result<String, String> {
+        let exe = exe.to_str().ok_or("the executable path must be UTF-8")?;
+        if exe.chars().any(char::is_control) {
+            return Err("the executable path contains control characters".into());
+        }
+        // Desktop Entry string escaping is applied before parsing the quoted Exec argument.
+        let command = exe.replace('\\', "\\\\\\\\").replace('"', "\\\\\"")
+            .replace('`', "\\\\`").replace('$', "\\\\$").replace('%', "%%");
+        Ok(format!("[Desktop Entry]\nType=Application\nName=FIFINE Lite\nExec=\"{command}\" {}\nTerminal=false\n", super::TRAY_FLAG))
+    }
+
+    fn current_entry() -> Result<String, String> {
+        desktop_entry(&std::env::current_exe().map_err(|error| error.to_string())?)
+    }
+
     pub fn is_enabled() -> bool {
-        false
+        let Ok(path) = path() else { return false };
+        let Ok(current_entry) = current_entry() else { return false };
+        fs::read_to_string(path).is_ok_and(|entry| entry == current_entry)
     }
-    pub fn set(_: bool) -> Result<(), String> {
-        Err("autostart is only supported on Windows".into())
+
+    pub fn set(enabled: bool) -> Result<(), String> {
+        let path = path()?;
+        if !enabled {
+            return match fs::remove_file(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result.map_err(|error| error.to_string()),
+            };
+        }
+        fs::create_dir_all(path.parent().expect("autostart parent")).map_err(|error| error.to_string())?;
+        let temporary = path.with_extension(format!("desktop.{}.tmp", std::process::id()));
+        fs::write(&temporary, current_entry()?).map_err(|error| error.to_string())?;
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(temporary);
+            return Err(error.to_string());
+        }
+        Ok(())
     }
+
     pub fn migrate() {}
+
+    #[cfg(test)]
+    #[test]
+    fn desktop_entry_quotes_exec_and_escapes_field_codes() {
+        let entry = desktop_entry(std::path::Path::new("/home/test/My 100% bin/fifine-lite")).unwrap();
+        assert!(entry.contains("Exec=\"/home/test/My 100%% bin/fifine-lite\" --tray\n"));
+        assert!(desktop_entry(std::path::Path::new("/bad\nname")).is_err());
+    }
 }
 
 pub use autostart_impl::{is_enabled as autostart_enabled, migrate as migrate_autostart, set as set_autostart};

@@ -148,7 +148,28 @@ fn scan(api: &mut Option<HidApi>) -> Vec<Found> {
 }
 
 fn write(device: &HidDevice, bytes: &[u8]) -> Result<(), Failure> {
-    device.write(bytes).map(|_| ()).map_err(|_| Failure::Io)
+    #[cfg(target_os = "linux")]
+    let report;
+    #[cfg(target_os = "linux")]
+    let bytes = if bytes.len() < 257 {
+        // Windows pads short microphone commands to the output report length.
+        // hidraw sends the length supplied by the caller.
+        report = padded_mic_report(bytes);
+        &report[..]
+    } else {
+        bytes
+    };
+    match device.write(bytes) {
+        Ok(written) if written >= bytes.len() => Ok(()),
+        _ => Err(Failure::Io),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn padded_mic_report(bytes: &[u8]) -> [u8; 257] {
+    let mut report = [0; 257];
+    report[..bytes.len()].copy_from_slice(bytes);
+    report
 }
 
 fn write_boom_arm(device: &HidDevice, frame: &Frame) -> Result<(), Failure> {
@@ -225,8 +246,26 @@ fn read_state(open: &Open) -> Result<Option<DeviceState>, Failure> {
     };
     write(&open.hid, &QUERY_REPORT)?;
     let mut buffer = [0u8; 257];
+    #[cfg(windows)]
     let length = open.hid.get_input_report(&mut buffer).map_err(|_| Failure::Io)?;
-    Ok(parse_input_report(&buffer[1..length.max(1)], layout, profile.has_eq).ok())
+    #[cfg(windows)]
+    return Ok(parse_input_report(&buffer[1..length.max(1)], layout, profile.has_eq).ok());
+    #[cfg(target_os = "linux")]
+    {
+        // Some kernel/firmware combinations expose the report only on the interrupt endpoint.
+        if let Ok(length) = open.hid.get_input_report(&mut buffer) {
+            if let Ok(state) = parse_input_report(linux_report_payload(&buffer[..length]), layout, profile.has_eq) {
+                return Ok(Some(state));
+            }
+        }
+        let length = open.hid.read_timeout(&mut buffer, 80).map_err(|_| Failure::Io)?;
+        Ok(parse_input_report(linux_report_payload(&buffer[..length]), layout, profile.has_eq).ok())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_report_payload(report: &[u8]) -> &[u8] {
+    report.strip_prefix(&[0]).unwrap_or(report)
 }
 
 pub fn spawn_device(
@@ -494,5 +533,15 @@ mod tests {
         assert!(!is_boom_arm_interface(0x00ff, 1, 0));
         assert!(!is_boom_arm_interface(0x000c, 1, 0));
         assert!(!is_boom_arm_interface(0x000c, 2, 1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hidraw_command_is_padded_and_report_id_is_optional_on_read() {
+        let report = padded_mic_report(&QUERY_REPORT);
+        assert_eq!(&report[..QUERY_REPORT.len()], &QUERY_REPORT);
+        assert!(report[QUERY_REPORT.len()..].iter().all(|byte| *byte == 0));
+        assert_eq!(linux_report_payload(&[0, 0xa5, 0x5a, 0xfe]), [0xa5, 0x5a, 0xfe]);
+        assert_eq!(linux_report_payload(&[0xa5, 0x5a, 0xfe]), [0xa5, 0x5a, 0xfe]);
     }
 }

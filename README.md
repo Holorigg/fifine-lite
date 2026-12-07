@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md)
 
-A small, fast Windows app for controlling fifine USB microphones and BM88 Pro lighting. It replaces the
+A small, fast desktop app for controlling fifine USB microphones and BM88 Pro lighting. It replaces the
 microphone screens of fifine Genie with a single ~17 MB executable that sits in the tray
 and uses no CPU while it is there.
 
@@ -56,6 +56,8 @@ Reports from owners are very welcome: open an issue and attach the output of
 fifine headsets and SC sound cards are not supported.
 
 ## Install
+
+For the Linux preview, see the [Linux installation guide](README.linux.md).
 
 Download the latest version from **[Releases](https://github.com/Holorigg/fifine-lite/releases/latest)**:
 

@@ -324,6 +324,18 @@ msgstr "Громкость, подсветка, эффекты и эквалай
 msgid "When the window is closed"
 msgstr "При закрытии окна"
 
+msgid "Start at login"
+msgstr "Запускать при входе"
+
+msgid "Starts in the tray if the desktop has one."
+msgstr "Запускается в трее, если он есть в рабочем окружении."
+
+msgid "Same as system"
+msgstr "Как в системе"
+
+msgid "The louder you speak, the more LEDs light up. This mode uses the microphone."
+msgstr "Чем громче голос, тем больше светодиодов загорается. В этом режиме используется микрофон."
+
 msgid "{} dB"
 msgstr "{} дБ"
 

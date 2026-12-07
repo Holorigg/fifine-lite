@@ -1040,7 +1040,9 @@ export component AppWindow inherits Window {
     in-out property <bool> close-prompt: false;
     in-out property <bool> close-remember: false;
     in-out property <bool> sidebar-collapsed: false;
-    // 0 follows Windows, 1 English, 2 Russian.
+    in property <bool> on-linux;
+    in property <bool> tray-available;
+    // 0 follows the OS, 1 English, 2 Russian.
     in-out property <int> language-index: 0;
     callback language-changed(int);
     property <length> sidebar-width: root.sidebar-collapsed ? 56px : 204px;
@@ -1763,7 +1765,7 @@ export component AppWindow inherits Window {
                                         @tr("The ring slowly fades in and out."),
                                         @tr("The whole spectrum runs around the ring."),
                                         @tr("Two colours flow into each other around the ring."),
-                                        @tr("The louder you speak, the more LEDs light up.\nWindows shows the microphone as in use meanwhile.")
+                                        root.on-linux ? @tr("The louder you speak, the more LEDs light up. This mode uses the microphone.") : @tr("The louder you speak, the more LEDs light up.\nWindows shows the microphone as in use meanwhile.")
                                     ];
                                     selected-index: root.anim-index;
                                     enabled: root.light-usable;
@@ -1826,8 +1828,8 @@ export component AppWindow inherits Window {
                         padding-top: 4px;
                         padding-bottom: 4px;
                         SettingRow {
-                            title: @tr("Start with Windows");
-                            tip: @tr("The app starts minimized to the tray.");
+                            title: root.on-linux ? @tr("Start at login") : @tr("Start with Windows");
+                            tip: root.on-linux ? @tr("Starts in the tray if the desktop has one.") : @tr("The app starts minimized to the tray.");
                             VerticalLayout {
                                 alignment: center;
                                 Switch {
@@ -1837,7 +1839,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Divider { }
-                        SettingRow {
+                        if root.tray-available : SettingRow {
                             title: @tr("When the window is closed");
                             Select {
                                 width: 220px;
@@ -1846,12 +1848,12 @@ export component AppWindow inherits Window {
                                 selected(i) => { root.close-action-changed(i); }
                             }
                         }
-                        Divider { }
+                        if root.tray-available : Divider { }
                         SettingRow {
                             title: @tr("Language");
                             Select {
                                 width: 220px;
-                                model: [@tr("Same as Windows"), "English", "Русский"];
+                                model: [root.on-linux ? @tr("Same as system") : @tr("Same as Windows"), "English", "Русский"];
                                 current-index <=> root.language-index;
                                 selected(i) => { root.language-changed(i); }
                             }

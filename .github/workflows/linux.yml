@@ -1,0 +1,60 @@
+name: Linux
+
+on:
+  push:
+    branches: [main, linux-preview]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install build and desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libpulse-dev libudev-dev pkg-config \
+            xvfb xauth xdotool openbox wmctrl dbus-x11 desktop-file-utils libxkbcommon-x11-0 libxcursor1 libx11-xcb1
+          rustup toolchain install 1.95.0 --profile minimal
+      - name: Build and test
+        run: |
+          cargo +1.95.0 test --release --locked --all-targets
+          cargo +1.95.0 build --release --locked
+      - name: Package Linux preview
+        run: |
+          desktop-file-validate packaging/linux/*.desktop
+          bash scripts/package-linux.sh
+          (cd dist/linux && sha256sum -c SHA256SUMS-LINUX.txt)
+          sudo apt-get install -y ./dist/linux/*.deb
+          if [[ $(ldd /usr/bin/fifine-lite) == *"not found"* ]]; then
+            ldd /usr/bin/fifine-lite
+            exit 1
+          fi
+      - name: Launch the installed app under X11 without a tray
+        run: |
+          dbus-run-session -- xvfb-run -a bash -e <<'BASH'
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_CONFIG_HOME=$(mktemp -d)
+          export SLINT_BACKEND=winit-software
+          openbox >/tmp/fifine-openbox.log 2>&1 &
+          fifine-lite --tray >/tmp/fifine-desktop.log 2>&1 &
+          app=$!
+          trap 'kill "$app" 2>/dev/null || true; cat /tmp/fifine-desktop.log' EXIT
+          window=$(timeout 20s xdotool search --sync --onlyvisible --name '^FIFINE Lite$' | head -n 1)
+          test -n "$window"
+          timeout 5s fifine-lite
+          test "$(xdotool search --onlyvisible --name '^FIFINE Lite$' | wc -l)" -eq 1
+          wmctrl -ic "$(printf '0x%x' "$window")"
+          timeout 10s tail --pid="$app" -f /dev/null
+          wait "$app"
+          BASH
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fifine-lite-linux-x64
+          path: dist/linux/
+          if-no-files-found: error

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FIFINE Lite
+Comment=Control FIFINE USB microphones and BM88 Pro lighting
+Comment[ru]=Управление USB-микрофонами FIFINE и подсветкой BM88 Pro
+Exec=fifine-lite
+Icon=io.github.holorigg.FifineLite
+Terminal=false
+Categories=AudioVideo;Audio;Settings;
