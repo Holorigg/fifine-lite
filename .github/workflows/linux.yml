@@ -18,8 +18,9 @@ jobs:
       - name: Install build and desktop test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libpulse-dev libudev-dev pkg-config \
-            xvfb xauth xdotool openbox wmctrl dbus-x11 desktop-file-utils libxkbcommon-x11-0 libxcursor1 libx11-xcb1
+          sudo apt-get install -y --no-install-recommends libasound2-dev libpulse-dev libudev-dev libfontconfig-dev pkg-config \
+            xvfb xauth xdotool openbox wmctrl dbus-x11 desktop-file-utils libxkbcommon-x11-0 libxcursor1 libx11-xcb1 \
+            python3-dbus python3-gi weston
           rustup toolchain install 1.95.0 --profile minimal
       - name: Build and test
         run: |
@@ -52,6 +53,74 @@ jobs:
           wmctrl -ic "$(printf '0x%x' "$window")"
           timeout 10s tail --pid="$app" -f /dev/null
           wait "$app"
+          BASH
+      - name: Test tray activation and fallback after the tray host disappears
+        run: |
+          dbus-run-session -- xvfb-run -a bash -e <<'BASH'
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_CONFIG_HOME=$(mktemp -d)
+          export SLINT_BACKEND=winit-software
+          openbox >/tmp/fifine-openbox.log 2>&1 &
+          /usr/bin/python3 .github/scripts/status-notifier-watcher.py "$XDG_RUNTIME_DIR/tray-item" &
+          watcher=$!
+          trap 'kill "$watcher" ${app:+"$app"} 2>/dev/null || true' EXIT
+          gdbus wait --session --timeout 5 org.kde.StatusNotifierWatcher
+          mkdir -p "$XDG_CONFIG_HOME/fifine-lite"
+          printf '%s\n' '{"close_action":"Tray"}' > "$XDG_CONFIG_HOME/fifine-lite/settings.json"
+          fifine-lite --tray &
+          app=$!
+          for attempt in {1..50}; do
+            if [[ -s "$XDG_RUNTIME_DIR/tray-item" ]]; then break; fi
+            sleep 0.1
+          done
+          item=$(cat "$XDG_RUNTIME_DIR/tray-item")
+          if xdotool search --onlyvisible --name '^FIFINE Lite$'; then
+            echo 'App should start hidden while a tray host is available'
+            exit 1
+          fi
+          gdbus call --session --dest "$item" --object-path /StatusNotifierItem \
+            --method org.kde.StatusNotifierItem.Activate 0 0
+          window=$(timeout 20s xdotool search --sync --onlyvisible --name '^FIFINE Lite$' | head -n 1)
+          wmctrl -ic "$(printf '0x%x' "$window")"
+          for attempt in {1..50}; do
+            if ! xdotool search --onlyvisible --name '^FIFINE Lite$'; then break; fi
+            sleep 0.1
+          done
+          if xdotool search --onlyvisible --name '^FIFINE Lite$'; then
+            echo 'Close should hide the app while a tray host is available'
+            exit 1
+          fi
+          kill "$watcher"
+          wait "$watcher" || true
+          window=$(timeout 20s xdotool search --sync --onlyvisible --name '^FIFINE Lite$' | head -n 1)
+          wmctrl -ic "$(printf '0x%x' "$window")"
+          timeout 10s tail --pid="$app" -f /dev/null
+          wait "$app"
+          BASH
+      - name: Launch the installed app under Wayland
+        run: |
+          dbus-run-session -- bash -e <<'BASH'
+          unset DISPLAY
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_CONFIG_HOME=$(mktemp -d)
+          export WAYLAND_DISPLAY=wayland-test
+          export SLINT_BACKEND=winit-software
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 >/tmp/fifine-weston.log 2>&1 &
+          compositor=$!
+          trap 'kill "$compositor" ${app:+"$app"} 2>/dev/null || true; cat /tmp/fifine-weston.log /tmp/fifine-wayland.log' EXIT
+          for attempt in {1..50}; do
+            if [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then break; fi
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          WAYLAND_DEBUG=client fifine-lite >/tmp/fifine-wayland.log 2>&1 &
+          app=$!
+          for attempt in {1..50}; do
+            if rg -q 'set_title\("FIFINE Lite"\)' /tmp/fifine-wayland.log; then break; fi
+            sleep 0.1
+          done
+          rg -q 'set_title\("FIFINE Lite"\)' /tmp/fifine-wayland.log
+          kill -0 "$app"
           BASH
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

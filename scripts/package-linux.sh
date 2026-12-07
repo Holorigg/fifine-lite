@@ -30,7 +30,7 @@ Architecture: amd64
 Maintainer: Holorigg <94655252+Holorigg@users.noreply.github.com>
 Section: sound
 Priority: optional
-Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64, libpulse0, libudev1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
+Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64, libpulse0, libudev1, libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
 Homepage: https://github.com/Holorigg/fifine-lite
 Description: Control FIFINE microphones and BM88 Pro lighting
  A desktop app for supported FIFINE USB microphones and accessories.

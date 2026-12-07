@@ -38,6 +38,11 @@ fn dispatch(ui: Weak<AppWindow>, action: Action) {
 pub fn show_window(ui: &AppWindow) {
     let _ = ui.show();
     ui.window().set_minimized(false);
+    #[cfg(target_os = "linux")]
+    {
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|window| window.focus_window());
+    }
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};

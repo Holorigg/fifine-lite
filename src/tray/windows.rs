@@ -80,4 +80,4 @@ impl Tray {
             tr("FIFINE Lite — microphone on", "FIFINE Lite — микрофон включён")
         }));
     }
-}\
+}

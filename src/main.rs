@@ -81,7 +81,12 @@ fn problem_text(problem: &Problem) -> String {
         )
         .to_owned(),
         Problem::CannotOpen(error) => {
-            format!("{}: {error}", tr("Could not open the FIFINE device", "Не удалось открыть устройство FIFINE"))
+            let message = format!("{}: {error}", tr("Could not open the FIFINE device", "Не удалось открыть устройство FIFINE"));
+            if cfg!(target_os = "linux") && error.to_ascii_lowercase().contains("permission denied") {
+                let hint = tr("Install the FIFINE Lite udev rule and reconnect the USB device.", "Установите правило udev для FIFINE Lite и переподключите устройство.");
+                return format!("{message}\n{hint}");
+            }
+            message
         }
         Problem::InvalidValue => {
             tr("This microphone does not accept that value", "Микрофон не принимает такое значение").to_owned()
@@ -654,7 +659,7 @@ fn wire_tick(app: &Rc<App>) -> slint::Timer {
         let wanted = on_screen
             && ui.get_page() == 0
             && ui.get_device_ready()
-            && app_in_foreground()
+            && app_in_foreground(&ui)
             && !PREVIEW.load(Ordering::Relaxed)
             && !state.profile.get().is_boom_arm();
         state.level.set_wanted(Consumer::Meter, wanted);
@@ -796,7 +801,7 @@ fn wire_lighting(ui: &AppWindow, app: &Rc<App>) {
 
 /// True when the foreground window belongs to this process.
 #[cfg(windows)]
-fn app_in_foreground() -> bool {
+fn app_in_foreground(_: &AppWindow) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let mut pid = 0u32;
     unsafe {
@@ -809,7 +814,8 @@ fn app_in_foreground() -> bool {
     pid == std::process::id()
 }
 
-#[cfg(not(windows))]
-fn app_in_foreground() -> bool {
-    true
+#[cfg(target_os = "linux")]
+fn app_in_foreground(ui: &AppWindow) -> bool {
+    use slint::winit_030::WinitWindowAccessor;
+    ui.window().with_winit_window(|window| window.has_focus()).unwrap_or(false)
 }

@@ -29,3 +29,4 @@ windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "W
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 ksni = { version = "0.3.7", features = ["blocking"] }
+slint = { version = "1.18", default-features = false, features = ["unstable-winit-030"] }

@@ -34,7 +34,7 @@ Run FIFINE Lite as your regular user. The rule grants HID access to the active d
 On Ubuntu 24.04, install Rust with rustup and the native build dependencies:
 
 ```sh
-sudo apt install build-essential pkg-config libasound2-dev libpulse-dev libudev-dev
+sudo apt install build-essential pkg-config libasound2-dev libpulse-dev libudev-dev libfontconfig-dev
 cargo build --release --locked
 ./target/release/fifine-lite
 ```
