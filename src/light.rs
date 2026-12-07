@@ -12,7 +12,7 @@ pub fn clock() -> f32 {
 }
 
 pub type Rgb = [u8; 3];
-/// Colours for a ring of up to `MAX_LEDS`; shorter rings use the first entries.
+/// Colours for up to `MAX_LEDS`; shorter devices use the first entries.
 pub type Frame = [Rgb; MAX_LEDS];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,7 +127,8 @@ mod tests {
         let silent = mode.frame(0.0, 0.0, 12);
         let loud = mode.frame(0.0, 1.0, 12);
         assert!(silent.iter().all(|led| led[0] < 20));
-        assert!(loud.iter().all(|led| led[0] == 255));
+        assert!(loud[..12].iter().all(|led| led[0] == 255));
+        assert!(loud[12..].iter().all(|led| led[0] < 20));
     }
 
     #[test]

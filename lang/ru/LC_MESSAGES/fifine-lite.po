@@ -60,6 +60,12 @@ msgstr "Эффекты"
 msgid "Effects are built into the microphone.\nCustom colours and animations come from the computer: keep the app running, it can sit in the tray."
 msgstr "Эффекты встроены в микрофон.\nСвой цвет и анимации идут с компьютера: программа должна быть запущена, её можно свернуть в трей."
 
+msgid "Custom colours and animations stay active while FIFINE Lite is running, including in the tray."
+msgstr "Свой цвет и анимации работают, пока запущена FIFINE Lite. Программу можно свернуть в трей."
+
+msgid "From base to microphone"
+msgstr "От основания к микрофону"
+
 msgid "Equalizer"
 msgstr "Эквалайзер"
 
@@ -213,8 +219,8 @@ msgstr "ТОЧКА"
 msgid "Per LED"
 msgstr "По светодиодам"
 
-msgid "Pick a colour and click the dots of the ring."
-msgstr "Выберите цвет и нажимайте на точки кольца."
+msgid "Pick a colour and click the LEDs to paint them."
+msgstr "Выберите цвет и нажимайте на светодиоды, которые хотите перекрасить."
 
 msgid "Point"
 msgstr "Точка"
@@ -270,8 +276,8 @@ msgstr "Запускать вместе с Windows"
 msgid "Stereo"
 msgstr "Стерео"
 
-msgid "Support for this model is based on fifine Genie data and has not been tested on the microphone itself."
-msgstr "Поддержка этой модели собрана по данным fifine Genie и не проверена на самом микрофоне."
+msgid "This model still needs testing with FIFINE Lite on real hardware."
+msgstr "Эту модель ещё нужно проверить с FIFINE Lite на реальном устройстве."
 
 msgid "The app starts minimized to the tray."
 msgstr "Программа стартует свёрнутой в трей."
@@ -293,6 +299,9 @@ msgstr "По кольцу бежит весь спектр."
 
 msgid "This model switches its built-in effects with the button on the microphone."
 msgstr "Эффекты этой модели переключаются кнопкой на самом микрофоне."
+
+msgid "The boom arm returns to its built-in effect a few seconds after you select Built-in or quit the app."
+msgstr "Пантограф вернётся к своему эффекту через несколько секунд после выбора режима «Встроенная» или выхода из приложения."
 
 msgid "Two colours flow into each other around the ring."
 msgstr "Два цвета перетекают друг в друга по кругу."

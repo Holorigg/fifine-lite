@@ -1,6 +1,6 @@
-//! Wire format shared by fifine's `A5 5A FE` microphones. Which codes and report offsets a
-//! given model uses is described by its [`Profile`](crate::profile::Profile).
-use crate::profile::{Codes, Field, Layout, MAX_LEDS};
+//! HID reports for fifine microphones and BM88 Pro lighting.
+use crate::light::Frame;
+use crate::profile::{BM88_PRO_LEDS, Codes, Field, Layout, MIC_MAX_LEDS};
 use serde::{Deserialize, Serialize};
 
 /// A setting the app can change. Models support different subsets.
@@ -57,8 +57,8 @@ pub const PATTERN_CUSTOM: u8 = 16;
 
 /// One colour per LED, matching Genie's Render(): A5 5A FE len 0B n, n×RGB, 16.
 /// Sent with report ID 0 and padded to the 256-byte transfer like the EQ report.
-pub fn frame_report(frame: &[[u8; 3]; MAX_LEDS], leds: usize) -> Vec<u8> {
-    let leds = leds.min(MAX_LEDS);
+pub fn frame_report(frame: &Frame, leds: usize) -> Vec<u8> {
+    let leds = leds.min(MIC_MAX_LEDS);
     let mut bytes = vec![0, 0xa5, 0x5a, 0xfe, (2 + 3 * leds) as u8, 0x0b, leds as u8];
     for rgb in &frame[..leds] {
         bytes.extend_from_slice(rgb);
@@ -66,6 +66,23 @@ pub fn frame_report(frame: &[[u8; 3]; MAX_LEDS], leds: usize) -> Vec<u8> {
     bytes.push(0x16);
     bytes.resize(257, 0);
     bytes
+}
+
+/// BM88 Pro takes a single 111-byte RGB frame as two 64-byte payloads, each
+/// prefixed with report ID zero. The second report is padded with zeros.
+pub fn boom_arm_reports(frame: &Frame) -> [[u8; 65]; 2] {
+    let mut payload = [0; 2 + 3 * BM88_PRO_LEDS + 1];
+    payload[0] = 0x41;
+    payload[1] = BM88_PRO_LEDS as u8;
+    let (colors, terminator) = payload[2..].split_at_mut(3 * BM88_PRO_LEDS);
+    colors.copy_from_slice(frame[..BM88_PRO_LEDS].as_flattened());
+    terminator[0] = 1;
+
+    let mut reports = [[0; 65]; 2];
+    for (report, chunk) in reports.iter_mut().zip(payload.chunks(64)) {
+        report[1..][..chunk.len()].copy_from_slice(chunk);
+    }
+    reports
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -116,7 +133,7 @@ pub fn parse_input_report(bytes: &[u8], layout: &Layout, has_eq: bool) -> Result
         let index = match field? {
             Field::At(index) => index,
             Field::AfterEq(offset) => eq_start + 100 + offset - 1,
-            Field::AfterLeds(index) if led_count == 0 => index.checked_sub(3 * MAX_LEDS)?,
+            Field::AfterLeds(index) if led_count == 0 => index.checked_sub(3 * MIC_MAX_LEDS)?,
             Field::AfterLeds(index) => index,
         };
         bytes.get(index).copied()
@@ -200,6 +217,21 @@ pub fn eq_report(channel: EqChannel, points: &[EqPoint]) -> Result<Vec<u8>, &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::MAX_LEDS;
+
+    #[test]
+    fn boom_arm_frame_preserves_rgb_across_report_boundary() {
+        let frame = std::array::from_fn(|i| [i as u8, 0x80 + i as u8, 0xff - i as u8]);
+        let [first, second] = boom_arm_reports(&frame);
+        assert_eq!(&first[..6], &[0, 0x41, 36, 0, 0x80, 0xff]);
+        assert_eq!(&first[63..], &frame[20][..2]);
+        assert_eq!(&second[..2], &[0, frame[20][2]]);
+        assert_eq!(&second[44..48], &[35, 0xa3, 0xdc, 1]);
+        assert_eq!(&second[48..], &[0; 17]);
+        let mut actual = first[3..].to_vec();
+        actual.extend_from_slice(&second[1..47]);
+        assert_eq!(actual, frame.as_flattened());
+    }
     use crate::profile::by_id;
 
     fn layout(id: &str) -> Layout {

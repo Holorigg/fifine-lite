@@ -666,14 +666,15 @@ component LedRing inherits Rectangle {
     in property <[color]> colors;
     in property <bool> lit: true;
     in property <bool> paintable;
+    in property <bool> strip: false;
     callback painted(int);
     width: 184px;
-    height: 184px;
-    border-radius: 92px;
+    height: root.strip ? 64px : 184px;
+    border-radius: root.strip ? 8px : 92px;
     background: #0b0c0e;
     border-width: 1px;
     border-color: Theme.line;
-    Rectangle {
+    if !root.strip : Rectangle {
         width: 88px;
         height: 88px;
         border-radius: 44px;
@@ -683,11 +684,11 @@ component LedRing inherits Rectangle {
     }
     for c[i] in root.colors : Rectangle {
         property <angle> a: i * 360deg / Math.max(root.colors.length, 1) + 180deg;
-        width: 24px;
-        height: 24px;
-        x: (parent.width - self.width) / 2 + 68px * Math.cos(self.a);
-        y: (parent.height - self.height) / 2 + 68px * Math.sin(self.a);
-        border-radius: 12px;
+        width: root.strip ? 12px : 24px;
+        height: self.width;
+        x: root.strip ? 9px + Math.mod(i, 12) * 14px : (parent.width - self.width) / 2 + 68px * Math.cos(self.a);
+        y: root.strip ? 10px + Math.floor(i / 12) * 16px : (parent.height - self.height) / 2 + 68px * Math.sin(self.a);
+        border-radius: self.width / 2;
         background: c;
         opacity: root.lit ? 1 : 0.3;
         border-width: dot-ta.has-hover && root.paintable ? 2px : 1px;
@@ -956,6 +957,7 @@ export component AppWindow inherits Window {
     in property <bool> experimental: false;
     // Profile id of the model; picks its picture.
     in property <string> model-id;
+    property <bool> is-boom-arm: root.model-id == "bm88pro";
     property <image> model-image: root.model-id == "am8pro" ? @image-url("images/genie/am8pro.png")
         : root.model-id == "am9" ? @image-url("images/genie/am9.png")
         : root.model-id == "a9" ? @image-url("images/genie/a9.png")
@@ -1111,7 +1113,7 @@ export component AppWindow inherits Window {
                         background: #f5a52422;
                         Text { text: "β"; color: Theme.amber; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                         beta-ta := TouchArea { }
-                        TipSource { text: @tr("Support for this model is based on fifine Genie data and has not been tested on the microphone itself."); hovered: beta-ta.has-hover; }
+                        TipSource { text: @tr("This model still needs testing with FIFINE Lite on real hardware."); hovered: beta-ta.has-hover; }
                     }
                     Rectangle {
                         x: parent.width - self.width;
@@ -1141,7 +1143,7 @@ export component AppWindow inherits Window {
                     selected(i) => { root.device-selected(i); }
                 }
                 Rectangle { height: 8px; }
-                NavItem { text: @tr("Mixer"); icon: Icons.mixer; collapsed: root.sidebar-collapsed; active: root.page == 0; clicked => { root.page = 0; } }
+                if !root.is-boom-arm : NavItem { text: @tr("Mixer"); icon: Icons.mixer; collapsed: root.sidebar-collapsed; active: root.page == 0; clicked => { root.page = 0; } }
                 if root.has-eq : NavItem { text: @tr("Equalizer"); icon: Icons.eq; collapsed: root.sidebar-collapsed; active: root.page == 1; clicked => { root.page = 1; } }
                 if root.has-lighting : NavItem { text: @tr("Lighting"); icon: Icons.sun; collapsed: root.sidebar-collapsed; active: root.page == 2; clicked => { root.page = 2; } }
                 Rectangle { }
@@ -1672,12 +1674,12 @@ export component AppWindow inherits Window {
                                     root.light-config-changed();
                                 }
                             }
-                            Hint { text: @tr("Effects are built into the microphone.\nCustom colours and animations come from the computer: keep the app running, it can sit in the tray."); }
+                            Hint { text: root.is-boom-arm ? @tr("Custom colours and animations stay active while FIFINE Lite is running, including in the tray.") : @tr("Effects are built into the microphone.\nCustom colours and animations come from the computer: keep the app running, it can sit in the tray."); }
                             Rectangle { horizontal-stretch: 1; }
                         }
 
                         if root.light-mode == 0 && root.pattern-count == 0 : Text {
-                            text: @tr("This model switches its built-in effects with the button on the microphone.");
+                            text: root.is-boom-arm ? @tr("The boom arm returns to its built-in effect a few seconds after you select Built-in or quit the app.") : @tr("This model switches its built-in effects with the button on the microphone.");
                             color: Theme.text-3;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -1717,9 +1719,15 @@ export component AppWindow inherits Window {
                                 alignment: start;
                                 LedRing {
                                     colors: root.ring-colors;
+                                    strip: root.is-boom-arm;
                                     lit: root.light-usable;
                                     paintable: root.light-mode == 1 && root.per-led && root.light-usable;
                                     painted(i) => { root.led-painted(i); }
+                                }
+                                if root.is-boom-arm : Text {
+                                    text: @tr("From base to microphone");
+                                    color: Theme.text-3;
+                                    font-size: 12px;
                                 }
                             }
                             VerticalLayout {
@@ -1739,7 +1747,7 @@ export component AppWindow inherits Window {
                                             root.light-config-changed();
                                         }
                                     }
-                                    if root.per-led : Hint { text: @tr("Pick a colour and click the dots of the ring."); }
+                                    if root.per-led : Hint { text: @tr("Pick a colour and click the LEDs to paint them."); }
                                     Rectangle { horizontal-stretch: 1; }
                                     if root.per-led : Button {
                                         text: @tr("Fill all");
@@ -1749,8 +1757,8 @@ export component AppWindow inherits Window {
                                 }
 
                                 if root.light-mode == 2 : ChoiceGrid {
-                                    columns: 4;
-                                    items: [@tr("Breathing"), @tr("Rainbow"), @tr("Gradient"), @tr("Voice")];
+                                    columns: root.is-boom-arm ? 3 : 4;
+                                    items: root.is-boom-arm ? [@tr("Breathing"), @tr("Rainbow"), @tr("Gradient")] : [@tr("Breathing"), @tr("Rainbow"), @tr("Gradient"), @tr("Voice")];
                                     tips: [
                                         @tr("The ring slowly fades in and out."),
                                         @tr("The whole spectrum runs around the ring."),

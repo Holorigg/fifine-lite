@@ -6,13 +6,13 @@ mod eq_ui;
 mod single_instance;
 mod tray;
 
-use app_settings::{AppSettings, CloseAction, Language, TRAY_FLAG};
+use app_settings::{AppSettings, CloseAction, Language, LightSettings, TRAY_FLAG};
 use fifine_lite::device::{DeviceEvent, DeviceInfo, Problem, WriteCommand, spawn_device};
 use fifine_lite::editor::EqEditor;
 use fifine_lite::i18n::{self, tr};
 use fifine_lite::level::{Consumer, LevelMonitor};
-use fifine_lite::light::{LightMode, hsv_to_rgb};
-use fifine_lite::profile::{self, MAX_LEDS, PROFILES, Profile};
+use fifine_lite::light::LightMode;
+use fifine_lite::profile::{self, BM88_PRO_ID, PROFILES, Profile};
 use fifine_lite::protocol::{DeviceState, PATTERN_CUSTOM, Setting};
 use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString};
 use std::cell::{Cell, RefCell};
@@ -67,16 +67,21 @@ struct App {
 fn problem_text(problem: &Problem) -> String {
     match problem {
         Problem::NotFound => tr(
-            "No supported fifine microphone found. Check the USB cable.",
-            "Поддерживаемый микрофон fifine не найден. Проверьте USB-кабель.",
+            "No supported FIFINE device found. Check the USB cable.",
+            "Поддерживаемое устройство FIFINE не найдено. Проверьте USB-кабель.",
         )
         .to_owned(),
         Problem::NotResponding => {
-            tr("The microphone is not responding. Check the USB cable.", "Микрофон не отвечает. Проверьте USB-кабель.")
+            tr("The device is not responding. Check the USB cable.", "Устройство не отвечает. Проверьте USB-кабель.")
                 .to_owned()
         }
+        Problem::UnsupportedAm8 => tr(
+            "This AM8 (firmware 1.00) does not respond to USB control commands.",
+            "У этого AM8 с прошивкой 1.00 управление по USB не работает.",
+        )
+        .to_owned(),
         Problem::CannotOpen(error) => {
-            format!("{}: {error}", tr("Could not open the microphone", "Не удалось открыть микрофон"))
+            format!("{}: {error}", tr("Could not open the FIFINE device", "Не удалось открыть устройство FIFINE"))
         }
         Problem::InvalidValue => {
             tr("This microphone does not accept that value", "Микрофон не принимает такое значение").to_owned()
@@ -106,29 +111,25 @@ impl App {
         }
     }
 
-    /// The custom lighting chosen in the UI; `None` while a built-in effect is selected.
+    fn read_lighting(&self, ui: &AppWindow, light: &mut LightSettings) {
+        light.light_mode = ui.get_light_mode().clamp(0, 2) as u8;
+        light.per_led = ui.get_per_led();
+        light.animation = ui.get_anim_index().clamp(0, 3) as u8;
+        light.anim_speed = ui.get_anim_speed();
+        light.second_hue = ui.get_second_hue();
+        light.custom_color = [ui.get_custom_hue(), ui.get_custom_sat(), ui.get_custom_value()];
+        light.leds = self.leds.borrow().clone();
+    }
+
     fn light_mode(&self, ui: &AppWindow) -> Option<LightMode> {
-        let color = hsv_to_rgb([ui.get_custom_hue(), ui.get_custom_sat(), ui.get_custom_value()]);
-        let speed = ui.get_anim_speed();
-        match ui.get_light_mode() {
-            1 if ui.get_per_led() => {
-                let leds = self.leds.borrow();
-                Some(LightMode::Static(std::array::from_fn(|i| hsv_to_rgb(leds[i]))))
-            }
-            1 => Some(LightMode::Static([color; MAX_LEDS])),
-            2 => Some(match ui.get_anim_index() {
-                0 => LightMode::Breath { color, speed },
-                1 => LightMode::Rainbow { speed },
-                2 => LightMode::Gradient { from: color, to: hsv_to_rgb([ui.get_second_hue(), 0.85, 1.0]), speed },
-                _ => LightMode::Voice { color },
-            }),
-            _ => None,
-        }
+        let mut light = LightSettings::default();
+        self.read_lighting(ui, &mut light);
+        light.mode(self.profile.get())
     }
 
     /// Shows the colours of the current mode on the ring diagram (a still picture).
-    fn update_ring(&self, ui: &AppWindow) {
-        let Some(mode) = self.light_mode(ui) else { return };
+    fn update_ring(&self, mode: Option<LightMode>) {
+        let Some(mode) = mode else { return };
         let leds = self.profile.get().leds;
         for (index, [r, g, b]) in mode.rest_frame(leds).into_iter().take(leds).enumerate() {
             let color = slint::Color::from_rgb_u8(r, g, b);
@@ -157,7 +158,9 @@ impl App {
     /// Lays the controls out for a model and loads that model's lighting choices.
     fn show_profile(&self, ui: &AppWindow, profile: &'static Profile) {
         self.profile.set(profile);
-        self.level.set_model(profile.name);
+        if !profile.is_boom_arm() {
+            self.level.set_model(profile.name);
+        }
         let (codes, layout) = (&profile.codes, profile.layout.as_ref());
         ui.set_device_name(profile.name.into());
         ui.set_experimental(!profile.verified);
@@ -183,16 +186,18 @@ impl App {
             ui.set_light_on(true);
         }
         let page = ui.get_page();
-        if (page == 1 && !profile.has_eq) || (page == 2 && profile.leds == 0 && profile.patterns == 0) {
+        if profile.is_boom_arm() && matches!(page, 0 | 1) {
+            ui.set_page(2);
+        } else if (page == 1 && !profile.has_eq) || (page == 2 && profile.leds == 0 && profile.patterns == 0) {
             ui.set_page(0);
         }
 
         let light = self.settings.borrow().light(profile.id);
-        *self.leds.borrow_mut() = light.led_colors();
+        *self.leds.borrow_mut() = light.led_colors(profile.leds);
         self.ring.set_vec(vec![slint::Color::default(); profile.leds]);
         ui.set_light_mode(i32::from(light.light_mode.min(2)));
         ui.set_per_led(light.per_led);
-        ui.set_anim_index(i32::from(light.animation.min(3)));
+        ui.set_anim_index(i32::from(if profile.is_boom_arm() && light.animation > 2 { 0 } else { light.animation.min(3) }));
         ui.set_anim_speed(light.anim_speed.clamp(0.2, 3.0));
         ui.set_second_hue(light.second_hue);
         ui.set_light_pattern_index(i32::from(light.builtin_pattern.min(profile.patterns.saturating_sub(1))));
@@ -201,7 +206,7 @@ impl App {
         ui.set_custom_sat(sat);
         ui.set_custom_value(value);
         self.show_effect_names(ui);
-        self.update_ring(ui);
+        self.update_ring(light.mode(profile));
     }
 
     /// Names for the microphone picker; two of the same model get a number.
@@ -284,7 +289,7 @@ impl App {
             }
         }
         // After a reconnect the microphone may be back on a built-in effect.
-        if just_connected && ui.get_light_mode() != 0 {
+        if just_connected && ui.get_light_mode() != 0 && !profile.is_boom_arm() {
             ui.invoke_light_config_changed();
         }
         if let Some((channel, points)) = state.eq {
@@ -307,21 +312,28 @@ impl App {
                 // Prefer the model used last time until the user picks one themselves.
                 if !self.picked.get() {
                     let last = self.settings.borrow().last_model.clone();
-                    if let Some(device) = devices.iter().find(|device| device.profile.id == last) {
+                    if let Some(device) = devices.iter().find(|device| device.supported && device.profile.id == last) {
                         self.send(WriteCommand::Select(device.key.clone()));
                     }
                 }
                 *self.devices.borrow_mut() = devices;
                 self.show_devices(&ui);
             }
-            DeviceEvent::Connected(device) => {
+            DeviceEvent::Connected(device) | DeviceEvent::Unsupported(device) => {
                 ui.set_device_ready(false);
                 ui.set_eq_ready(false);
                 self.editor.lock().unwrap().forget_device();
                 self.show_profile(&ui, device.profile);
+                if !device.supported {
+                    ui.set_experimental(false);
+                    ui.set_has_mute(false);
+                    let problem = Problem::UnsupportedAm8;
+                    ui.set_device_status(problem_text(&problem).into());
+                    *self.problem.borrow_mut() = Some(problem);
+                }
                 let index = self.devices.borrow().iter().position(|other| other.key == device.key);
                 ui.set_device_index(index.map_or(0, |index| index as i32));
-                if self.settings.borrow().last_model != device.profile.id {
+                if device.supported && self.settings.borrow().last_model != device.profile.id {
                     self.settings.borrow_mut().last_model = device.profile.id.to_owned();
                     self.save_settings();
                 }
@@ -348,7 +360,7 @@ impl App {
         eq_ui::refresh(ui, &self.editor.lock().unwrap());
         let status = match &*self.problem.borrow() {
             Some(problem) => problem_text(problem),
-            None => tr("Looking for a microphone…", "Поиск микрофона…").to_owned(),
+            None => tr("Looking for a FIFINE device…", "Поиск устройства FIFINE…").to_owned(),
         };
         ui.set_device_status(status.into());
         if let Some(tray) = &*self.tray.borrow() {
@@ -423,6 +435,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     *app.tray.borrow_mut() = Some(tray);
     app.apply_language(&ui);
     apply_preview(&ui, &app);
+    if let Some(arm) = profile::by_id(BM88_PRO_ID) {
+        let mode = app.settings.borrow().light(BM88_PRO_ID).mode(arm);
+        if mode.is_some() {
+            let _ = app.writer.send(WriteCommand::BoomArmLight(mode));
+        }
+    }
 
     let event_app = app.clone();
     ON_DEVICE_EVENT.with(|handler| {
@@ -629,7 +647,8 @@ fn wire_tick(app: &Rc<App>) -> slint::Timer {
             && ui.get_page() == 0
             && ui.get_device_ready()
             && app_in_foreground()
-            && !PREVIEW.load(Ordering::Relaxed);
+            && !PREVIEW.load(Ordering::Relaxed)
+            && !state.profile.get().is_boom_arm();
         state.level.set_wanted(Consumer::Meter, wanted);
         let active = wanted && state.level.capturing();
         if ui.get_level_active() != active {
@@ -678,7 +697,7 @@ fn apply_preview(ui: &AppWindow, app: &Rc<App>) {
             }
         }
     }
-    app.update_ring(ui);
+    app.update_ring(app.light_mode(ui));
 }
 
 /// Lighting page: effect names, built-in effects, custom colours and animations.
@@ -717,24 +736,23 @@ fn wire_lighting(ui: &AppWindow, app: &Rc<App>) {
     ui.on_light_config_changed(move || {
         let Some(ui) = state.ui.upgrade() else { return };
         let profile = state.profile.get();
-        {
+        let mode = {
             let mut settings = state.settings.borrow_mut();
             let light = settings.light_mut(profile.id);
-            light.light_mode = ui.get_light_mode().clamp(0, 2) as u8;
-            light.per_led = ui.get_per_led();
-            light.animation = ui.get_anim_index().clamp(0, 3) as u8;
-            light.anim_speed = ui.get_anim_speed();
-            light.second_hue = ui.get_second_hue();
-            light.custom_color = [ui.get_custom_hue(), ui.get_custom_sat(), ui.get_custom_value()];
-            light.leds = state.leds.borrow().clone();
-        }
+            state.read_lighting(&ui, light);
+            light.mode(profile)
+        };
         let saver = state.clone();
         save_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(400), move || saver.save_settings());
-        state.update_ring(&ui);
+        state.update_ring(mode);
 
         let was = previous_mode.replace(ui.get_light_mode());
+        if profile.is_boom_arm() {
+            let _ = state.writer.send(WriteCommand::BoomArmLight(mode));
+            return;
+        }
         let usable = ui.get_light_on() && ui.get_device_ready() && profile.leds > 0;
-        match state.light_mode(&ui) {
+        match mode {
             None => {
                 state.send(WriteCommand::Light(None));
                 if was != 0 && usable && profile.patterns > 0 {

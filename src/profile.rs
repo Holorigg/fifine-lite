@@ -1,17 +1,20 @@
-//! What the app knows about each supported microphone: USB identity, command codes,
+//! What the app knows about each device: USB identity, command codes,
 //! where each setting sits in the state report and which controls to show.
 //!
 //! Offsets and codes come from fifine Genie's device tables. Only the AM8 Pro has been
 //! checked against real hardware; the rest are marked `verified: false`.
 
-/// All supported microphones share fifine's USB vendor ID.
+/// All supported devices share fifine's USB vendor ID.
 pub const VENDOR_ID: u16 = 0x3142;
 /// Vendor-defined HID collection the control interface normally uses.
 pub const USAGE_PAGE: u16 = 0xff00;
 pub const USAGE: u16 = 0x55aa;
 
-/// The most LEDs any supported ring has.
-pub const MAX_LEDS: usize = 12;
+/// Full LED block in the microphone protocol.
+pub const MIC_MAX_LEDS: usize = 12;
+pub const BM88_PRO_ID: &str = "bm88pro";
+pub const BM88_PRO_LEDS: usize = 36;
+pub const MAX_LEDS: usize = BM88_PRO_LEDS;
 
 /// Position of a one-byte value in the state report (index 0 is the leading A5).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,7 +74,7 @@ pub struct Profile {
     pub product_id: u16,
     /// Checked on real hardware.
     pub verified: bool,
-    /// LEDs in the ring; 0 means no controllable lighting.
+    /// Number of LEDs; 0 means no controllable lighting.
     pub leds: usize,
     /// Number of built-in light effects; 0 means they cannot be chosen from the computer.
     pub patterns: u8,
@@ -87,6 +90,17 @@ pub struct Profile {
     pub codes: Codes,
     /// `None`: the microphone only takes commands and lighting, its state cannot be read.
     pub layout: Option<Layout>,
+}
+
+impl Profile {
+    pub fn is_boom_arm(&self) -> bool {
+        self.id == BM88_PRO_ID
+    }
+
+    /// The AM8 revision in issue #2 ignores the USB control commands.
+    pub fn supports_revision(&self, release: u16) -> bool {
+        !(self.product_id == 0xa010 && release == 0x0100)
+    }
 }
 
 const NO_CODES: Codes = Codes {
@@ -148,7 +162,7 @@ impl PartialEq for Profile {
     }
 }
 
-pub static PROFILES: [Profile; 6] = [
+pub static PROFILES: [Profile; 7] = [
     Profile {
         id: "am8pro",
         name: "AM8 Pro",
@@ -298,6 +312,22 @@ pub static PROFILES: [Profile; 6] = [
             ..NO_LAYOUT
         }),
     },
+    Profile {
+        id: BM88_PRO_ID,
+        name: "BM88 Pro",
+        product_id: 0x0088,
+        verified: false,
+        leds: BM88_PRO_LEDS,
+        patterns: 0,
+        holds_custom_light: false,
+        noise_levels: 0,
+        volume_max: 0,
+        mix_max: 0,
+        has_eq: false,
+        has_reset: false,
+        codes: NO_CODES,
+        layout: None,
+    },
 ];
 
 pub fn by_product_id(product_id: u16) -> Option<&'static Profile> {
@@ -323,5 +353,13 @@ mod tests {
         }
         assert_eq!(by_product_id(424).map(|p| p.id), Some("am8pro"));
         assert_eq!(by_product_id(40976).map(|p| p.id), Some("am8"));
+    }
+
+    #[test]
+    fn only_the_reported_am8_revision_is_blocked() {
+        let am8 = by_product_id(0xa010).unwrap();
+        assert!(!am8.supports_revision(0x0100));
+        assert!(am8.supports_revision(0x0200));
+        assert!(by_product_id(0x01a8).unwrap().supports_revision(0x0100));
     }
 }

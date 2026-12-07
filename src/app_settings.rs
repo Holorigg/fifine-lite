@@ -1,5 +1,6 @@
 //! App preferences stored in %APPDATA%, plus the Windows autostart entry.
-use fifine_lite::profile::MAX_LEDS;
+use fifine_lite::light::{LightMode, hsv_to_rgb};
+use fifine_lite::profile::{MAX_LEDS, Profile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -70,7 +71,7 @@ impl Language {
     }
 }
 
-/// Lighting choices; every microphone model keeps its own.
+/// Lighting choices; every model keeps its own.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LightSettings {
     /// 0 built-in effect, 1 custom colour, 2 animation.
@@ -119,10 +120,30 @@ impl Default for LightSettings {
 
 impl LightSettings {
     /// Per-LED colours, padded with the primary colour.
-    pub fn led_colors(&self) -> Vec<[f32; 3]> {
+    pub fn led_colors(&self, count: usize) -> Vec<[f32; 3]> {
         let mut leds = self.leds.clone();
-        leds.resize(MAX_LEDS, self.custom_color);
+        leds.resize(count, self.custom_color);
         leds
+    }
+
+    pub fn mode(&self, profile: &Profile) -> Option<LightMode> {
+        let color = hsv_to_rgb(self.custom_color);
+        let speed = self.anim_speed.clamp(0.2, 3.0);
+        match self.light_mode {
+            1 if self.per_led => {
+                let leds = self.led_colors(MAX_LEDS);
+                Some(LightMode::Static(std::array::from_fn(|i| hsv_to_rgb(leds[i]))))
+            }
+            1 => Some(LightMode::Static([color; MAX_LEDS])),
+            2 => Some(match self.animation {
+                0 => LightMode::Breath { color, speed },
+                1 => LightMode::Rainbow { speed },
+                2 => LightMode::Gradient { from: color, to: hsv_to_rgb([self.second_hue, 0.85, 1.0]), speed },
+                _ if profile.is_boom_arm() => LightMode::Breath { color, speed },
+                _ => LightMode::Voice { color },
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -282,5 +303,21 @@ mod tests {
         assert_eq!((light.light_mode, light.animation, light.builtin_pattern), (2, 1, 8));
         assert_eq!(light.effect_names, ["Wave"]);
         assert_eq!(settings.light("am9").light_mode, 0);
+    }
+
+    #[test]
+    fn saved_boom_arm_settings_keep_the_last_led_and_leave_default_effect_alone() {
+        let arm = fifine_lite::profile::by_id(fifine_lite::profile::BM88_PRO_ID).unwrap();
+        let mut settings = LightSettings::default();
+        assert_eq!(settings.mode(arm), None);
+        settings.light_mode = 1;
+        settings.per_led = true;
+        settings.custom_color = [0.0, 1.0, 1.0];
+        settings.leds = vec![[120.0, 1.0, 1.0]; arm.leds];
+        settings.leds[35] = [240.0, 1.0, 1.0];
+        let restored: LightSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let Some(LightMode::Static(frame)) = restored.mode(arm) else { panic!("expected a static frame") };
+        assert_eq!(frame[0], [0, 255, 0]);
+        assert_eq!(frame[35], [0, 0, 255]);
     }
 }

@@ -2,11 +2,11 @@
 
 **English** · [Русский](README.ru.md)
 
-A small, fast Windows app for controlling fifine USB microphones. It replaces the
+A small, fast Windows app for controlling fifine USB microphones and BM88 Pro lighting. It replaces the
 microphone screens of fifine Genie with a single ~17 MB executable that sits in the tray
 and uses no CPU while it is there.
 
-It talks to the microphone directly over USB HID. fifine Genie does not have to be
+It talks to the hardware directly over USB HID. fifine Genie does not have to be
 installed or running.
 
 > Unofficial project, not affiliated with or endorsed by fifine.
@@ -27,7 +27,7 @@ installed or running.
 - **Lighting** – the built-in effects (with your own labels for them), a custom colour for
   the whole ring or for each LED, and animations: breathing, rainbow, gradient and a
   voice-reactive level ring.
-- **Several microphones** – every supported microphone that is plugged in appears in a
+- **Several devices** – every recognized device that is plugged in appears in a
   picker; each model keeps its own lighting settings.
 - **Tray** – closes to the tray, the icon turns red while the microphone is muted, the menu
   mutes without opening the window. Optional start with Windows.
@@ -37,7 +37,7 @@ installed or running.
 The window shows only what the connected model can do: a microphone without volume faders
 or voice effects simply has no such controls.
 
-## Supported microphones
+## Supported devices
 
 | Model | Status | Controls |
 |---|---|---|
@@ -45,11 +45,11 @@ or voice effects simply has no such controls.
 | AM9 | Untested | Mute, noise suppression, voice effects, EQ, lighting |
 | A9 | Untested | Mute, noise suppression, voice effects, pickup pattern, EQ, lighting |
 | A8 Plus | Untested | Lighting (custom colours and animations) |
-| AM8 | Untested | Mute, noise suppression (3 levels), low cut, mid boost, monitor mix, EQ, lighting |
+| AM8 (`3142:A010`, firmware 1.00) | Detected only | This revision ignores USB control commands ([#2](https://github.com/Holorigg/fifine-lite/issues/2)) |
 | AM68 | Untested | Mute, noise suppression (3 levels), gain, headphone volume, monitor mix, EQ, lighting |
+| BM88 Pro (`3142:0088`) | Beta | All 36 LEDs: one colour, per-LED colours, breathing, rainbow, gradient |
 
-"Untested" models are built from the device tables inside fifine Genie and have not been
-run against the real microphone. They are marked with a **β** next to the model name.
+"Untested" and beta models are marked with a **β** next to the model name.
 Reports from owners are very welcome: open an issue and attach the output of
 `cargo run --release --example probe`.
 
@@ -86,6 +86,9 @@ the checksums of the files.
   the app quits. Animations need the app running (the tray is enough).
 - On the other models custom colours and animations are streamed from the computer, so the
   app has to keep running for them.
+- Select **BM88 Pro → Lighting** to set the boom arm's colour. It keeps its lighting while
+  you switch back to your microphone. A few seconds after choosing **Built-in** or quitting
+  the app, the arm returns to its built-in effect.
 - The voice level meter opens the microphone only while the mixer page is on screen, so
   Windows shows "microphone in use" only then. The voice-reactive lighting keeps it open
   for as long as it is selected.
@@ -93,9 +96,10 @@ the checksums of the files.
 
 ## How it works
 
-fifine microphones share one HID protocol (`A5 5A FE …` packets): short commands for
+The microphone profiles use the `A5 5A FE …` HID protocol: short commands for
 settings, a 256-byte packet for the equalizer, one colour frame per ring update, and a
 state report that the app polls a little more than once a second.
+The BM88 Pro receives each 36-LED RGB frame in two HID output reports.
 
 What differs between models is described in one place, [`src/profile.rs`](src/profile.rs):
 the USB product ID, the number of LEDs, the command code of each setting and where that
