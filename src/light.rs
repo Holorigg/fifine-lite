@@ -27,11 +27,12 @@ pub enum LightMode {
     Gradient { from: Rgb, to: Rgb, speed: f32 },
     /// A VU ring: the number of lit LEDs follows the microphone level.
     Voice { color: Rgb },
+    Am8Meter { color: Rgb },
 }
 
 impl LightMode {
     pub fn needs_level(&self) -> bool {
-        matches!(self, LightMode::Voice { .. })
+        matches!(self, LightMode::Voice { .. } | LightMode::Am8Meter { .. })
     }
 
     /// True when the frame changes over time and has to be streamed.
@@ -43,7 +44,7 @@ impl LightMode {
     pub fn rest_frame(&self, leds: usize) -> Frame {
         match *self {
             LightMode::Static(frame) => frame,
-            LightMode::Breath { color, .. } | LightMode::Voice { color } => [color; MAX_LEDS],
+            LightMode::Breath { color, .. } | LightMode::Voice { color } | LightMode::Am8Meter { color } => [color; MAX_LEDS],
             LightMode::Rainbow { .. } | LightMode::Gradient { .. } => self.frame(0.0, 0.0, leds),
         }
     }
@@ -67,6 +68,17 @@ impl LightMode {
                 let k = 1.0 - (pos * 2.0 - 1.0).abs();
                 mix(from, to, k)
             }),
+            LightMode::Am8Meter { color } => {
+                // AM8 positions run clockwise. LED 8 sits below the mute lamp.
+                let db = 20.0 * level.max(0.0001).log10();
+                let radius = ((db + 50.0) / 44.0).clamp(0.0, 1.0) * 7.0;
+                let mut frame = [[0; 3]; MAX_LEDS];
+                for (i, pixel) in frame[..12].iter_mut().enumerate() {
+                    let distance = i.abs_diff(7);
+                    *pixel = scale(color, (radius - distance.min(12 - distance) as f32).clamp(0.0, 1.0));
+                }
+                frame
+            }
             LightMode::Voice { color } => {
                 // Map -50..-6 dBFS to the whole ring; the last lit LED is partially bright.
                 let db = if level <= 0.0001 { -60.0 } else { 20.0 * level.log10() };
@@ -119,6 +131,18 @@ mod tests {
         assert_eq!(hsv_to_rgb([240.0, 1.0, 1.0]), [0, 0, 255]);
         assert_eq!(hsv_to_rgb([0.0, 0.0, 1.0]), [255, 255, 255]);
         assert_eq!(hsv_to_rgb([300.0, 1.0, 0.0]), [0, 0, 0]);
+    }
+
+    #[test]
+    fn am8_meter_grows_from_the_mute_lamp() {
+        let mode = LightMode::Am8Meter { color: [0, 255, 0] };
+        assert!(mode.needs_level());
+        assert_eq!(mode.frame(0.0, 0.0, 12), [[0; 3]; MAX_LEDS]);
+        let quiet = mode.frame(0.0, 0.008, 12);
+        assert!(quiet[7][1] > quiet[6][1] && quiet[6][1] > 0);
+        assert_eq!(quiet[6], quiet[8]);
+        assert_eq!(quiet[1], [0; 3]);
+        assert_eq!(&mode.frame(0.0, 1.0, 12)[..12], &[[0, 255, 0]; 12]);
     }
 
     #[test]

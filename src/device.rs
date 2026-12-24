@@ -19,6 +19,7 @@ pub struct DeviceInfo {
     pub key: String,
     pub profile: &'static Profile,
     pub supported: bool,
+    pub b5: Option<[u8; 3]>,
 }
 
 pub enum WriteCommand {
@@ -41,7 +42,7 @@ pub enum WriteCommand {
 pub enum Problem {
     NotFound,
     NotResponding,
-    UnsupportedAm8,
+    UnsupportedAm8(Option<[u8; 3]>),
     CannotOpen(String),
     InvalidValue,
     InvalidEq,
@@ -92,6 +93,42 @@ struct Open {
     hid: HidDevice,
 }
 
+// AM8 (3142:a010) reports USB 1.00 on both firmware versions.
+fn b5_version(report: &[u8]) -> Option<[u8; 3]> {
+    let data = report.strip_prefix(&[0]).unwrap_or(report);
+    if data.len() != 256 || !data.starts_with(&[0xa5, 0x5a, 0, 14, 0x42])
+        || data[14..19] != [2, b'B', b'5', 1, 0x16]
+    {
+        return None;
+    }
+    Some([data[5], data[6], data[7]])
+}
+
+fn am8_lighting(report: &[u8]) -> bool {
+    let data = report.strip_prefix(&[0]).unwrap_or(report);
+    b5_version(report) == Some([0, 7, 4]) && data[8..14] == [2, 43, 2, 2, 23, 2]
+}
+
+fn probe_am8(hid: &HidDevice) -> (Option<[u8; 3]>, bool) {
+    // SET_REPORT followed by GET_REPORT on the same handle. No firmware writes.
+    let mut query = [0; 257];
+    query[1..6].copy_from_slice(&[0xa5, 0x5a, 0, 0, 0x16]);
+    for _ in 0..2 {
+        if hid.send_output_report(&query).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(65));
+        let mut buf = [0; 257];
+        if let Ok(n) = hid.get_input_report(&mut buf) {
+            let data = &buf[..n];
+            if let Some(version) = b5_version(data) {
+                return (Some(version), am8_lighting(data));
+            }
+        }
+    }
+    (None, false)
+}
+
 fn is_boom_arm_interface(usage_page: u16, usage: u16, interface: i32) -> bool {
     usage_page == 0x000c && usage == 0x0001 && interface == 1
 }
@@ -123,11 +160,14 @@ fn scan(api: &mut Option<HidApi>) -> Vec<Found> {
         if !exact && (profile.is_boom_arm() || device.usage_page() < 0xff00) {
             continue;
         }
+        if profile.is_am8() && (!exact || device.interface_number() != 4) {
+            continue;
+        }
         let unit = device.serial_number().unwrap_or_default().to_owned();
         let path = device.path().to_owned();
         let key = format!("{}|{}", profile.id, path.to_string_lossy());
-        let supported = profile.supports_revision(device.release_number());
-        found.push((Found { info: DeviceInfo { key, profile, supported }, path }, unit, exact));
+        let info = DeviceInfo { key, profile, supported: true, b5: None };
+        found.push((Found { info, path }, unit, exact));
     }
     // One microphone exposes several interfaces: keep the usual collection when the model
     // has it, otherwise one fallback interface per unit.
@@ -300,7 +340,7 @@ pub fn spawn_device(
                 _ => None,
             };
             let mut wake = next_scan;
-            if microphone.is_some() {
+            if microphone.is_some_and(|mic| !mic.info.profile.is_am8()) {
                 wake = wake.min(next_poll);
             }
             if frame_interval.is_some() {
@@ -386,22 +426,26 @@ pub fn spawn_device(
                     unsupported_key = None;
                 }
                 match (target, api.as_ref()) {
-                    (Some(found), _) if !found.info.supported => {
-                        if unsupported_key.is_none() {
-                            unsupported_key = Some(found.info.key.clone());
-                            missing_reported = false;
-                            emit(DeviceEvent::Unsupported(found.info.clone()));
-                        }
-                    }
+                    (Some(_), _) if unsupported_key.is_some() => {}
                     (Some(found), Some(api)) => match background_arms
                         .iter()
                         .position(|arm| arm.info.key == found.info.key)
                         .map_or_else(|| api.open_path(&found.path), |index| Ok(background_arms.swap_remove(index).hid))
                     {
                         Ok(hid) => {
-                            emit(DeviceEvent::Connected(found.info.clone()));
-                            open = Some(Open { info: found.info.clone(), hid });
-                            if found.info.profile.is_boom_arm() {
+                            let mut info = found.info.clone();
+                            if info.profile.is_am8() {
+                                (info.b5, info.supported) = probe_am8(&hid);
+                                if !info.supported {
+                                    unsupported_key = Some(info.key.clone());
+                                    missing_reported = false;
+                                    emit(DeviceEvent::Unsupported(info));
+                                    continue;
+                                }
+                            }
+                            emit(DeviceEvent::Connected(info.clone()));
+                            open = Some(Open { info, hid });
+                            if found.info.profile.is_boom_arm() || found.info.profile.is_am8() {
                                 emit(DeviceEvent::State(DeviceState::default()));
                             }
                             custom_held = false;
@@ -463,7 +507,11 @@ pub fn spawn_device(
                 if profile.leds == 0 || profile.is_boom_arm() {
                     return Ok(());
                 }
-                write(&device.hid, &frame_report(frame, profile.leds))?;
+                let packet = frame_report(frame, profile.leds);
+                if profile.is_am8() {
+                    return device.hid.send_output_report(&packet).map_err(|_| Failure::Io);
+                }
+                write(&device.hid, &packet)?;
                 if let (true, false, Some(code)) = (profile.holds_custom_light, custom_held, profile.codes.light_pattern) {
                     // Without this the ring falls back to its built-in effect half a second
                     // after the last frame.
@@ -501,7 +549,7 @@ pub fn spawn_device(
                     result = show_frame(&mode.frame(clock(), level.peak(), profile.leds));
                 }
             }
-            if result.is_ok() && !profile.is_boom_arm() && Instant::now() >= next_poll {
+            if result.is_ok() && !profile.is_boom_arm() && !profile.is_am8() && Instant::now() >= next_poll {
                 next_poll = Instant::now() + POLL;
                 result = match read_state(device) {
                     Ok(Some(state)) => {
@@ -537,6 +585,26 @@ pub fn spawn_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn am8_requires_the_verified_b5_build() {
+        let mut data = [0; 257];
+        data[1..20].copy_from_slice(&[
+            0xa5, 0x5a, 0, 14, 0x42, 0, 7, 4, 2, 43, 2, 2, 23, 2, 2, b'B', b'5', 1, 0x16,
+        ]);
+        assert!(am8_lighting(&data));
+        assert!(am8_lighting(&data[1..]));
+        assert!(!am8_lighting(&data[..256]));
+        for i in 1..20 {
+            data[i] ^= 1;
+            assert!(!am8_lighting(&data));
+            data[i] ^= 1;
+        }
+        data[8] = 3;
+        assert_eq!(b5_version(&data), Some([0, 7, 3]));
+        assert!(!am8_lighting(&data));
+        assert!(!am8_lighting(&[]));
+    }
 
     #[test]
     fn boom_arm_uses_only_the_lighting_interface() {

@@ -45,7 +45,7 @@ or voice effects simply has no such controls.
 | AM9 | Untested | Mute, noise suppression, voice effects, EQ, lighting |
 | A9 (`01A9`, `02A9`) | Untested | Mute, noise suppression, voice effects, pickup pattern, EQ, lighting |
 | A8 Plus | Untested | Lighting (custom colours and animations) |
-| AM8 (`3142:A010`, firmware 1.00) | Detected only | This revision ignores USB control commands ([#2](https://github.com/Holorigg/fifine-lite/issues/2)) |
+| AM8 (`3142:A010`) | Beta | RGB on the verified B5 0.7.4 build, including a voice meter centred below the mute light. B5 0.7.3 and unknown builds are detection-only ([#2](https://github.com/Holorigg/fifine-lite/issues/2)). |
 | AM68 | Untested | Mute, noise suppression (3 levels), gain, headphone volume, monitor mix, EQ, lighting |
 | BM88 Pro (`3142:0088`) | Beta | All 36 LEDs: one colour, per-LED colours, breathing, rainbow, gradient |
 

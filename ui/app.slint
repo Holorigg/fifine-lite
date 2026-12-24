@@ -950,6 +950,7 @@ export component AppWindow inherits Window {
     in property <string> app-version;
 
     // The microphone being controlled and what it can do.
+    in property <string> firmware;
     in property <string> device-name;
     in property <[string]> device-names: [];
     in-out property <int> device-index: 0;
@@ -1148,7 +1149,7 @@ export component AppWindow inherits Window {
                     selected(i) => { root.device-selected(i); }
                 }
                 Rectangle { height: 8px; }
-                if !root.is-boom-arm : NavItem { text: @tr("Mixer"); icon: Icons.mixer; collapsed: root.sidebar-collapsed; active: root.page == 0; clicked => { root.page = 0; } }
+                if !root.is-boom-arm && root.model-id != "am8" : NavItem { text: @tr("Mixer"); icon: Icons.mixer; collapsed: root.sidebar-collapsed; active: root.page == 0; clicked => { root.page = 0; } }
                 if root.has-eq : NavItem { text: @tr("Equalizer"); icon: Icons.eq; collapsed: root.sidebar-collapsed; active: root.page == 1; clicked => { root.page = 1; } }
                 if root.has-lighting : NavItem { text: @tr("Lighting"); icon: Icons.sun; collapsed: root.sidebar-collapsed; active: root.page == 2; clicked => { root.page = 2; } }
                 Rectangle { }
@@ -1169,7 +1170,7 @@ export component AppWindow inherits Window {
                     if !root.sidebar-collapsed : Text {
                         x: 38px;
                         height: parent.height;
-                        text: root.device-ready ? @tr("Connected")
+                        text: root.firmware != "" ? root.firmware : root.device-ready ? @tr("Connected")
                             : root.device-unsupported ? @tr("Detected") : @tr("Not connected");
                         color: Theme.text-2;
                         font-size: 12px;

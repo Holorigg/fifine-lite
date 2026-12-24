@@ -1,0 +1,15 @@
+# Build against the staged release tree from scripts/package-linux.sh.
+pkgname=fifine-lite
+pkgver=0.3.5
+pkgrel=1
+pkgdesc='Control FIFINE USB microphones and BM88 Pro lighting'
+arch=('x86_64')
+url='https://github.com/Holorigg/fifine-lite'
+license=('GPL-3.0-only')
+depends=(glibc gcc-libs alsa-lib libpulse libusb systemd-libs fontconfig libx11 libxcb
+         libxcursor libxkbcommon libxkbcommon-x11 wayland)
+options=(!strip !debug)
+
+package() {
+    cp -a "$startdir/usr" "$pkgdir/"
+}

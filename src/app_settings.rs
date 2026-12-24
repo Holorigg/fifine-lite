@@ -140,6 +140,7 @@ impl LightSettings {
                 1 => LightMode::Rainbow { speed },
                 2 => LightMode::Gradient { from: color, to: hsv_to_rgb([self.second_hue, 0.85, 1.0]), speed },
                 _ if profile.is_boom_arm() => LightMode::Breath { color, speed },
+                _ if profile.is_am8() => LightMode::Am8Meter { color },
                 _ => LightMode::Voice { color },
             }),
             _ => None,

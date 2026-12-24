@@ -75,11 +75,17 @@ fn problem_text(problem: &Problem) -> String {
             tr("The device is not responding. Check the USB cable.", "Устройство не отвечает. Проверьте USB-кабель.")
                 .to_owned()
         }
-        Problem::UnsupportedAm8 => tr(
-            "This AM8 (firmware 1.00) does not respond to USB control commands.",
-            "У этого AM8 с прошивкой 1.00 управление по USB не работает.",
-        )
-        .to_owned(),
+        Problem::UnsupportedAm8(Some([0, 7, 3])) => tr(
+            "AM8 B5 0.7.3 does not respond to RGB commands. Lighting requires the tested B5 0.7.4 build.",
+            "AM8 B5 0.7.3 не реагирует на команды RGB. Подсветка проверена на B5 0.7.4.",
+        ).to_owned(),
+        Problem::UnsupportedAm8(Some([a, b, c])) => format!(
+            "AM8 B5 {a}.{b}.{c} — {}", tr("Unverified build. Lighting disabled.", "Сборка не проверена. Подсветка отключена.")
+        ),
+        Problem::UnsupportedAm8(None) => tr(
+            "Could not read the AM8 firmware version. Close Genie and reconnect the microphone.",
+            "Не удалось прочитать версию прошивки AM8. Закройте Genie и переподключите микрофон.",
+        ).to_owned(),
         Problem::CannotOpen(error) => {
             let message = format!("{}: {error}", tr("Could not open the FIFINE device", "Не удалось открыть устройство FIFINE"));
             if cfg!(target_os = "linux") && error.to_ascii_lowercase().contains("permission denied") {
@@ -129,7 +135,7 @@ impl App {
     }
 
     fn show_connection_problem(&self, ui: &AppWindow, problem: Option<Problem>) {
-        ui.set_device_unsupported(problem == Some(Problem::UnsupportedAm8));
+        ui.set_device_unsupported(matches!(problem, Some(Problem::UnsupportedAm8(_))));
         *self.problem.borrow_mut() = problem;
         self.refresh_device_status(ui);
     }
@@ -208,6 +214,7 @@ impl App {
         self.profile.set(profile);
         let (codes, layout) = (&profile.codes, profile.layout.as_ref());
         ui.set_device_name(profile.name.into());
+        ui.set_firmware("".into());
         ui.set_experimental(!profile.verified);
         ui.set_model_id(profile.id.into());
         ui.set_has_light_switch(codes.light_switch.is_some());
@@ -227,11 +234,11 @@ impl App {
         ui.set_volume_max(f32::from(profile.volume_max.max(1)));
         ui.set_mix_max(f32::from(profile.mix_max.max(1)));
         // A microphone without a readable light switch is treated as always lit.
-        if layout.is_none_or(|layout| layout.light_switch.is_none()) {
+        if profile.is_am8() || layout.is_none_or(|layout| layout.light_switch.is_none()) {
             ui.set_light_on(true);
         }
         let page = ui.get_page();
-        if profile.is_boom_arm() && matches!(page, 0 | 1) {
+        if (profile.is_boom_arm() || profile.is_am8()) && matches!(page, 0 | 1) {
             ui.set_page(2);
         } else if (page == 1 && !profile.has_eq) || (page == 2 && profile.leds == 0 && profile.patterns == 0) {
             ui.set_page(0);
@@ -370,11 +377,14 @@ impl App {
                 ui.set_eq_ready(false);
                 self.editor.lock().unwrap().forget_device();
                 self.show_profile(&ui, device.profile);
+                if let Some([a, b, c]) = device.b5 {
+                    ui.set_firmware(format!("B5 {a}.{b}.{c}").into());
+                }
                 if !device.supported {
                     ui.set_experimental(false);
                     ui.set_has_mute(false);
                 }
-                self.show_connection_problem(&ui, (!device.supported).then_some(Problem::UnsupportedAm8));
+                self.show_connection_problem(&ui, (!device.supported).then_some(Problem::UnsupportedAm8(device.b5)));
                 let index = self.devices.borrow().iter().position(|other| other.key == device.key);
                 ui.set_device_index(index.map_or(0, |index| index as i32));
                 if device.supported && self.settings.borrow().last_model != device.profile.id {
@@ -384,6 +394,7 @@ impl App {
             }
             DeviceEvent::State(state) => self.on_state(&ui, state),
             DeviceEvent::Disconnected(problem) => {
+                ui.set_firmware("".into());
                 ui.set_device_ready(false);
                 ui.set_eq_ready(false);
                 self.show_connection_problem(&ui, Some(problem));
@@ -852,8 +863,8 @@ fn unsupported_am8_status_clears_on_unplug_and_supported_connection() {
     let (writer, _) = mpsc::channel();
     let settings = AppSettings { last_model: "am8pro".into(), language: Language::English, ..Default::default() };
     let app = App::new(&ui, writer, settings, LevelMonitor::spawn()).unwrap();
-    let am8 = DeviceInfo { key: "am8".into(), profile: profile::by_id("am8").unwrap(), supported: false };
-    let pro = DeviceInfo { key: "am8pro".into(), profile: &PROFILES[0], supported: true };
+    let am8 = DeviceInfo { key: "am8".into(), profile: profile::by_id("am8").unwrap(), supported: false, b5: Some([0, 7, 3]) };
+    let pro = DeviceInfo { key: "am8pro".into(), profile: &PROFILES[0], supported: true, b5: None };
 
     app.apply_language(&ui);
     assert!(!ui.get_device_unsupported());
@@ -861,20 +872,29 @@ fn unsupported_am8_status_clears_on_unplug_and_supported_connection() {
     assert!(ui.get_device_unsupported());
     assert!(!ui.get_device_ready());
     assert!(!ui.get_has_mute());
-    assert!(ui.get_device_status().contains("firmware 1.00"));
+    assert!(ui.get_device_status().contains("B5 0.7.3"));
     app.settings.borrow_mut().language = Language::Russian;
     app.apply_language(&ui);
-    assert!(ui.get_device_status().contains("прошивкой 1.00"));
+    assert!(ui.get_device_status().contains("B5 0.7.3"));
 
     app.on_device_event(DeviceEvent::Disconnected(Problem::NotFound));
     assert!(!ui.get_device_unsupported());
     assert!(!ui.get_device_ready());
-    assert!(!ui.get_device_status().contains("1.00"));
+    assert!(!ui.get_device_status().contains("B5 0.7.3"));
 
+    let mut newer = am8.clone();
+    newer.b5 = Some([0, 7, 4]);
+    newer.supported = true;
+    app.on_device_event(DeviceEvent::Connected(newer));
+    app.on_device_event(DeviceEvent::State(DeviceState::default()));
+    assert_eq!(ui.get_firmware(), "B5 0.7.4");
+    assert_eq!(ui.get_page(), 2);
+    assert!(ui.get_device_ready() && ui.get_light_on());
+    assert!(!ui.get_has_mute() && !ui.get_has_reset() && !ui.get_has_eq());
     app.on_device_event(DeviceEvent::Unsupported(am8));
     app.on_device_event(DeviceEvent::Connected(pro));
     assert!(!ui.get_device_unsupported());
-    assert!(!ui.get_device_status().contains("1.00"));
+    assert!(!ui.get_device_status().contains("B5 0.7.3"));
     assert!(!ui.get_device_ready());
     app.on_device_event(DeviceEvent::State(DeviceState { mic_mute: Some(true), ..Default::default() }));
     assert!(ui.get_device_ready());

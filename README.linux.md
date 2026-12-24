@@ -1,8 +1,14 @@
 # FIFINE Lite for Linux
 
-The Linux build is built on Ubuntu 24.04 for x86-64. It works with X11 or Wayland and uses the same device profiles as the Windows app. Physical USB testing on Linux is still pending.
+The Linux build is compiled on Ubuntu 24.04 for x86-64. It works with X11 or Wayland and uses the same device profiles as the Windows app. Physical USB testing on Linux is still pending.
 
 ## Install
+
+On Arch Linux or CachyOS, download the x86_64 package and run
+
+```sh
+sudo pacman -U ./fifine-lite-*-x86_64.pkg.tar.zst
+```
 
 On Ubuntu 24.04, install the `.deb` from the directory where you downloaded it:
 
@@ -42,6 +48,8 @@ cargo build --release --locked
 The release binary also uses the usual X11 or Wayland desktop libraries. For testing on a minimal system, `SLINT_BACKEND=winit-software` selects Slint's software renderer.
 
 ## По-русски
+
+На Arch Linux и CachyOS установите пакет командой `sudo pacman -U ./fifine-lite-*-x86_64.pkg.tar.zst`. Правило udev входит в пакет. После установки переподключите микрофон.
 
 Версия для Linux собрана на Ubuntu 24.04 для x86-64. Установите `.deb` командой выше, переподключите устройство и запустите FIFINE Lite из меню приложений. Для portable-архива правило udev нужно установить один раз вручную. Саму программу запускайте от обычного пользователя.
 

@@ -97,9 +97,8 @@ impl Profile {
         self.id == BM88_PRO_ID
     }
 
-    /// The AM8 revision in issue #2 ignores the USB control commands.
-    pub fn supports_revision(&self, release: u16) -> bool {
-        !(self.product_id == 0xa010 && release == 0x0100)
+    pub fn is_am8(&self) -> bool {
+        self.product_id == 0xa010
     }
 }
 
@@ -270,12 +269,13 @@ pub static PROFILES: [Profile; 7] = [
         leds: 12,
         patterns: 0,
         holds_custom_light: false,
-        noise_levels: 3,
+        noise_levels: 0,
         volume_max: 0,
-        mix_max: 24,
-        has_eq: true,
-        has_reset: true,
-        codes: Codes { low_cut: Some(0x16), mid_boost: Some(0x15), ..LEGACY_CODES },
+        mix_max: 0,
+        has_eq: false,
+        has_reset: false,
+        codes: NO_CODES,
+        // Keep the legacy report layout for offline parsing only.
         layout: Some(Layout {
             led_count_at: 15,
             light_switch: Some(Field::At(4)),
@@ -352,7 +352,7 @@ mod tests {
         for pid in [0x01a9, 0x02a9] {
             let profile = by_product_id(pid).unwrap();
             assert!(std::ptr::eq(profile, a9));
-            assert!(profile.supports_revision(0x0100));
+            assert!(!profile.is_am8());
         }
         assert!(by_product_id(0x03a9).is_none());
     }
@@ -371,10 +371,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_reported_am8_revision_is_blocked() {
+    fn standard_am8_is_lighting_only() {
         let am8 = by_product_id(0xa010).unwrap();
-        assert!(!am8.supports_revision(0x0100));
-        assert!(am8.supports_revision(0x0200));
-        assert!(by_product_id(0x01a8).unwrap().supports_revision(0x0100));
+        assert!(am8.is_am8());
+        assert_eq!(am8.leds, 12);
+        assert!(!am8.has_reset && !am8.has_eq && am8.codes.mute.is_none());
+        assert!(!by_product_id(0x01a8).unwrap().is_am8());
     }
 }

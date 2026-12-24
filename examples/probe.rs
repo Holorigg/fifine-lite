@@ -21,11 +21,12 @@ fn main() {
                 }
             }
             DeviceEvent::Connected(device) => {
-                boom_arm = device.profile.is_boom_arm();
+                boom_arm = device.profile.is_boom_arm() || device.profile.is_am8();
+                if let Some([a,b,c]) = device.b5 { println!("B5 {a}.{b}.{c}"); }
                 println!("connected to {}", device.profile.name);
             }
             DeviceEvent::Unsupported(device) => {
-                println!("{} is detected but this revision has no USB control", device.profile.name);
+                println!("{} detected, lighting unavailable (B5 {:?})", device.profile.name, device.b5);
                 break;
             }
             DeviceEvent::State(state) => {
