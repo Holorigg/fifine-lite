@@ -43,7 +43,7 @@ or voice effects simply has no such controls.
 |---|---|---|
 | AM8 Pro | Tested on hardware | Everything above |
 | AM9 | Untested | Mute, noise suppression, voice effects, EQ, lighting |
-| A9 | Untested | Mute, noise suppression, voice effects, pickup pattern, EQ, lighting |
+| A9 (`01A9`, `02A9`) | Untested | Mute, noise suppression, voice effects, pickup pattern, EQ, lighting |
 | A8 Plus | Untested | Lighting (custom colours and animations) |
 | AM8 (`3142:A010`, firmware 1.00) | Detected only | This revision ignores USB control commands ([#2](https://github.com/Holorigg/fifine-lite/issues/2)) |
 | AM68 | Untested | Mute, noise suppression (3 levels), gain, headphone volume, monitor mix, EQ, lighting |
@@ -57,7 +57,7 @@ fifine headsets and SC sound cards are not supported.
 
 ## Install
 
-For the Linux preview, see the [Linux installation guide](README.linux.md).
+For Linux, see the [Linux installation guide](README.linux.md).
 
 Download the latest version from **[Releases](https://github.com/Holorigg/fifine-lite/releases/latest)**:
 

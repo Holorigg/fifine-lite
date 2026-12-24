@@ -331,6 +331,10 @@ pub static PROFILES: [Profile; 7] = [
 ];
 
 pub fn by_product_id(product_id: u16) -> Option<&'static Profile> {
+    // Genie lists 02a9. The A9 reported in issue #5 uses 01a9.
+    if product_id == 0x01a9 {
+        return by_id("a9");
+    }
     PROFILES.iter().find(|profile| profile.product_id == product_id)
 }
 
@@ -341,6 +345,17 @@ pub fn by_id(id: &str) -> Option<&'static Profile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_a9_product_ids_select_the_same_profile() {
+        let a9 = by_id("a9").unwrap();
+        for pid in [0x01a9, 0x02a9] {
+            let profile = by_product_id(pid).unwrap();
+            assert!(std::ptr::eq(profile, a9));
+            assert!(profile.supports_revision(0x0100));
+        }
+        assert!(by_product_id(0x03a9).is_none());
+    }
 
     #[test]
     fn profiles_are_distinct_and_fit_the_ring() {

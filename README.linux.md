@@ -1,6 +1,6 @@
 # FIFINE Lite for Linux
 
-The Linux preview is built on Ubuntu 24.04 for x86-64. It works with X11 or Wayland and uses the same device profiles as the Windows app. Physical USB testing on Linux is still pending.
+The Linux build is built on Ubuntu 24.04 for x86-64. It works with X11 or Wayland and uses the same device profiles as the Windows app. Physical USB testing on Linux is still pending.
 
 ## Install
 
@@ -43,6 +43,6 @@ The release binary also uses the usual X11 or Wayland desktop libraries. For tes
 
 ## По-русски
 
-Тестовая версия собрана на Ubuntu 24.04 для x86-64. Установите `.deb` командой выше, переподключите устройство и запустите FIFINE Lite из меню приложений. Для portable-архива правило udev нужно установить один раз вручную. Саму программу запускайте от обычного пользователя.
+Версия для Linux собрана на Ubuntu 24.04 для x86-64. Установите `.deb` командой выше, переподключите устройство и запустите FIFINE Lite из меню приложений. Для portable-архива правило udev нужно установить один раз вручную. Саму программу запускайте от обычного пользователя.
 
 Трей работает в окружениях с поддержкой StatusNotifierItem, например KDE Plasma. Если трея нет, закрытие окна завершает программу. Настройки сохраняются в `$XDG_CONFIG_HOME/fifine-lite/settings.json` или `~/.config/fifine-lite/settings.json`. Для индикатора уровня и голосовой подсветки нужен аудиовход FIFINE, доступный через PipeWire (PulseAudio), PulseAudio или ALSA.
