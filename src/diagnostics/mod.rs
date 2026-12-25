@@ -938,11 +938,26 @@ mod tests {
         );
 
         // Localized Russian OS error containing user path & device path must collapse to fixed English enum.
-        let (cat, code) = classify_raw_error_message(
-            "Отказано в доступе (0x00000005): \\\\?\\hid#vid_3142&pid_01a8#7&1234 C:\\Users\\IvanPetrov",
+        let (cat_text, _) = classify_raw_error_message(
+            "Отказано в доступе: \\\\?\\hid#vid_3142&pid_01a8#7&1234 C:\\Users\\IvanPetrov",
         );
-        assert_eq!(cat, IoErrorCategory::AccessDenied);
-        assert_eq!(code, Some(5));
+        assert_eq!(cat_text, IoErrorCategory::AccessDenied);
+        #[cfg(windows)]
+        {
+            let (cat, code) = classify_raw_error_message(
+                "Отказано в доступе (0x00000005): \\\\?\\hid#vid_3142&pid_01a8#7&1234 C:\\Users\\IvanPetrov",
+            );
+            assert_eq!(cat, IoErrorCategory::AccessDenied);
+            assert_eq!(code, Some(5));
+        }
+        #[cfg(not(windows))]
+        {
+            let (cat, code) = classify_raw_error_message(
+                "Отказано в доступе (errno 13): /dev/hidraw3 /home/IvanPetrov",
+            );
+            assert_eq!(cat, IoErrorCategory::AccessDenied);
+            assert_eq!(code, Some(13));
+        }
         assert_eq!(classify_windows_error_code(32), IoErrorCategory::Busy);
         assert_eq!(classify_linux_errno(13), IoErrorCategory::AccessDenied);
 
