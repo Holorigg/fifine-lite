@@ -346,3 +346,177 @@ msgid "−∞ dB"
 msgstr "−∞ дБ"
 msgid "Hide in the tray"
 msgstr "Сворачивать в трей"
+
+msgid "Check for updates automatically"
+msgstr "Проверять обновления автоматически"
+
+msgid "Checks GitHub Releases at most once per day on startup. Downloads are verified with SHA-256."
+msgstr "Проверяет релизы на GitHub не чаще раза в день при запуске. Файлы проверяются по SHA-256."
+
+msgid "Updates"
+msgstr "Обновления"
+
+msgid "Update…"
+msgstr "Обновить…"
+
+msgid "Checking…"
+msgstr "Проверка…"
+
+msgid "Check now"
+msgstr "Проверить"
+
+msgid "Update {}"
+msgstr "Обновление {}"
+
+msgid "Update available: {}"
+msgstr "Доступно обновление: {}"
+
+msgid "Copy command"
+msgstr "Копировать команду"
+
+msgid "Skip"
+msgstr "Пропустить"
+
+msgid "Later"
+msgstr "Позже"
+
+msgid "Update now"
+msgstr "Обновить сейчас"
+
+msgid "Download package"
+msgstr "Скачать пакет"
+
+msgid "Comet"
+msgstr "Комета"
+
+msgid "Wave"
+msgstr "Волна"
+
+msgid "Sparkle"
+msgstr "Искры"
+
+msgid "The LEDs slowly fade in and out."
+msgstr "Светодиоды плавно разгораются и гаснут."
+
+msgid "The whole spectrum runs across the LEDs."
+msgstr "По светодиодам бежит весь спектр."
+
+msgid "Two colours flow into each other."
+msgstr "Два цвета перетекают друг в друга."
+
+msgid "A bright comet with a fading tail sweeps across the LEDs."
+msgstr "Яркая комета с затухающим хвостом бежит по светодиодам."
+
+msgid "A smooth two-colour wave flows across the LEDs."
+msgstr "Плавная двухцветная волна бежит по светодиодам."
+
+msgid "A bright comet with a fading tail sweeps around the ring."
+msgstr "Яркая комета с затухающим хвостом бежит по кольцу."
+
+msgid "A smooth two-colour wave flows around the ring."
+msgstr "Плавная двухцветная волна бежит по кольцу."
+
+msgid "Individual LEDs shimmer gently like fireflies."
+msgstr "Отдельные светодиоды мягко мерцают, как светлячки."
+
+msgid "Preset name"
+msgstr "Название пресета"
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Delete selected preset"
+msgstr "Удалить выбранный пресет"
+
+msgid "Microphone input (level meter)"
+msgstr "Аудиовход (шкала голоса)"
+
+msgid "Use Auto unless you renamed your microphone in the OS sound settings."
+msgstr "Оставьте «Авто», если не переименовывали микрофон в настройках звука ОС."
+
+msgid "Refresh"
+msgstr "Обновить"
+
+msgid "Dismiss"
+msgstr "Скрыть"
+
+msgid "FIFINE Lite updated. The bundled 70-fifine-lite.rules changed — reinstall it into /etc/udev/rules.d/ if your device does not connect."
+msgstr "FIFINE Lite обновился. Файл 70-fifine-lite.rules изменился — переустановите его в /etc/udev/rules.d/, если устройство перестало подключаться."
+
+msgid "Retry connection"
+msgstr "Повторить подключение"
+
+msgid "Diagnostics"
+msgstr "Диагностика"
+
+msgid "Device details"
+msgstr "Об устройстве"
+
+msgid "Inspect detected FIFINE USB/HID interfaces and export an anonymized English report. Available without a connected microphone."
+msgstr "Проверка USB/HID-интерфейсов FIFINE и экспорт обезличенного отчёта на английском. Доступно без подключённого микрофона."
+
+msgid "Collecting…"
+msgstr "Сбор…"
+
+msgid "Back"
+msgstr "Назад"
+
+msgid "Rescan"
+msgstr "Пересканировать"
+
+msgid "Extended diagnostics…"
+msgstr "Расширенная диагностика…"
+
+msgid "Shows what will be checked before running read-only HID open and status probes."
+msgstr "Перед запуском показывает, что именно будет проверено (только чтение)."
+
+msgid "Copy report"
+msgstr "Копировать отчёт"
+
+msgid "Save report"
+msgstr "Сохранить отчёт"
+
+msgid "Collecting system information…"
+msgstr "Сбор сведений о системе…"
+
+msgid "No FIFINE USB devices (VID 3142) detected."
+msgstr "USB-устройства FIFINE (VID 3142) не обнаружены."
+
+msgid "REPORT PREVIEW (ANONYMIZED, ENGLISH)"
+msgstr "ПРЕДПРОСМОТР ОТЧЁТА (ОБЕЗЛИЧЕН, НА АНГЛИЙСКОМ)"
+
+msgid "No serial numbers, usernames, paths, or audio capture"
+msgstr "Без серийных номеров, имён, путей и записи звука"
+
+msgid "Running standard diagnostics…"
+msgstr "Выполняется обычная диагностика…"
+
+msgid "Device Technical Details"
+msgstr "Сведения об устройстве"
+
+msgid "Model"
+msgstr "Модель"
+
+msgid "USB revision (bcdDevice)"
+msgstr "Ревизия USB (bcdDevice)"
+
+msgid "Firmware"
+msgstr "Прошивка"
+
+msgid "Available features"
+msgstr "Доступные функции"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Run Extended Diagnostics?"
+msgstr "Запустить расширенную диагностику?"
+
+msgid "WILL CHECK (READ-ONLY)"
+msgstr "ЧТО БУДЕТ ПРОВЕРЕНО (ТОЛЬКО ЧТЕНИЕ)"
+
+msgid "WILL NOT DO"
+msgstr "ЧЕГО ПРОГРАММА НЕ СДЕЛАЕТ"
+
+msgid "Run extended check"
+msgstr "Запустить проверку"

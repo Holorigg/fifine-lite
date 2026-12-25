@@ -7,6 +7,15 @@ export struct EqBandView {
     plot-y: float,
 }
 
+export struct DiagDeviceView {
+    title: string,
+    status: string,
+    // 0 = ok (green), 1 = warning (amber), 2 = error (red)
+    severity: int,
+    detail: string,
+    hint: string,
+}
+
 // Neutral graphite palette with a single accent. Colour is reserved for state:
 // accent = selected/active, red = muted/destructive, green = connected, amber = warning.
 global Theme {
@@ -195,6 +204,7 @@ component Button inherits Rectangle {
     callback clicked;
     property <color> fg: root.kind == "primary" ? #ffffff : root.kind == "danger" ? Theme.red : Theme.text;
     property <bool> hot: ta.has-hover && root.enabled;
+    horizontal-stretch: 0;
     height: 32px;
     border-radius: 6px;
     background: root.kind == "primary" ? (root.hot ? Theme.accent-hover : Theme.accent)
@@ -964,6 +974,7 @@ export component AppWindow inherits Window {
         : root.model-id == "a9" ? @image-url("images/genie/a9.png")
         : root.model-id == "am8" ? @image-url("images/genie/am8.png")
         : root.model-id == "am68" ? @image-url("images/genie/am68.png")
+        : root.model-id == "bm88pro" ? @image-url("images/genie/bm88pro.png")
         : @image-url("");
     property <bool> has-image: root.model-image.width > 0;
     in property <bool> has-light-switch: false;
@@ -1071,21 +1082,85 @@ export component AppWindow inherits Window {
     in property <[string]> effect-custom-names: [];
     // Text of the effect name field; empty while the effect has no name of its own.
     property <string> effect-name-draft;
-    property <color> second-color: hsv(root.second-hue, 0.85, 1);
+    property <color> second-color: hsv(root.second-hue, 0.85, Math.clamp(root.custom-value, 0.05, 1));
     property <bool> light-usable: root.device-ready && root.light-on;
+    in property <[string]> light-preset-names: [];
+    in-out property <int> light-preset-index: -1;
+    in-out property <string> light-preset-draft: "";
     callback light-config-changed();
     callback led-painted(int);
     callback led-fill-all();
     callback effect-name-edited(int, string);
+    callback light-preset-selected(int);
+    callback light-preset-saved(string);
+    callback light-preset-deleted(int);
     function sync-effect-draft() {
         root.effect-name-draft = root.effect-custom-names[root.light-pattern-index];
     }
     changed light-pattern-index => { root.sync-effect-draft(); }
 
+    // Audio input override (level meter & Voice RGB fallback for renamed microphones)
+    in property <[string]> audio-input-names: [];
+    in-out property <int> audio-input-index: 0;
+    callback audio-input-changed(int);
+    callback audio-inputs-refresh();
+
+    // One-shot Linux portable udev rule update notice
+    in-out property <bool> udev-update-notice: false;
+    callback udev-notice-dismissed();
+
     // Microphone level meter
     in-out property <float> mic-level: 0;
     in-out property <float> mic-level-db: -60;
     in-out property <bool> level-active: false;
+
+    // Built-in diagnostics (strictly English regardless of app UI language)
+    in-out property <bool> diag-running: false;
+    in-out property <bool> diag-extended-prompt: false;
+    in property <string> diag-mode-label: "Standard";
+    in property <string> diag-system-summary: "";
+    in property <[DiagDeviceView]> diag-devices: [];
+    in property <string> diag-report-text: "";
+    in-out property <string> diag-feedback: "";
+    in property <string> diag-extended-summary: "";
+    in property <[string]> diag-extended-will: [];
+    in property <[string]> diag-extended-wont: [];
+    callback diag-open();
+    callback diag-rescan();
+    callback diag-retry();
+    callback diag-run-extended();
+    callback diag-copy();
+    callback diag-save();
+
+    // Connected device technical card (on demand, strictly English)
+    in-out property <bool> tech-card-open: false;
+    in property <string> tech-model: "";
+    in property <string> tech-pid: "";
+    in property <string> tech-bcd: "";
+    in property <string> tech-firmware: "";
+    in property <string> tech-features: "";
+    callback tech-card-requested();
+
+    // Built-in updater
+    in-out property <bool> auto-check-updates: true;
+    in property <bool> update-checking: false;
+    in property <bool> update-available: false;
+    in property <string> update-version: "";
+    in property <string> update-status-text: "";
+    in property <string> update-notes: "";
+    in property <bool> update-can-self-install: true;
+    in-out property <bool> update-dialog-open: false;
+    in property <bool> update-downloading: false;
+    in property <float> update-progress: 0;
+    in property <string> update-progress-text: "";
+    in property <string> update-install-cmd: "";
+    in property <string> update-saved-path: "";
+    callback auto-updates-toggled(bool);
+    callback check-updates-requested();
+    callback update-install-requested();
+    callback update-skip-requested();
+    callback update-open-release-page();
+    callback update-copy-command();
 
     HorizontalLayout {
         // ───────── Sidebar ─────────
@@ -1153,7 +1228,41 @@ export component AppWindow inherits Window {
                 if root.has-eq : NavItem { text: @tr("Equalizer"); icon: Icons.eq; collapsed: root.sidebar-collapsed; active: root.page == 1; clicked => { root.page = 1; } }
                 if root.has-lighting : NavItem { text: @tr("Lighting"); icon: Icons.sun; collapsed: root.sidebar-collapsed; active: root.page == 2; clicked => { root.page = 2; } }
                 Rectangle { }
-                NavItem { text: @tr("Settings"); icon: Icons.gear; collapsed: root.sidebar-collapsed; active: root.page == 3; clicked => { root.page = 3; } }
+                if root.update-available : Rectangle {
+                    height: 34px;
+                    border-radius: 6px;
+                    background: upd-ta.has-hover ? #8b7cf833 : Theme.accent-dim;
+                    border-width: 1px;
+                    border-color: #8b7cf866;
+                    Rectangle {
+                        x: 14px;
+                        y: (parent.height - self.height) / 2;
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Theme.accent;
+                    }
+                    if !root.sidebar-collapsed : Text {
+                        x: 34px;
+                        width: parent.width - 42px;
+                        height: parent.height;
+                        text: @tr("Update {}", root.update-version);
+                        color: Theme.text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    upd-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.update-dialog-open = true; }
+                    }
+                    TipSource {
+                        text: root.sidebar-collapsed ? @tr("Update available: {}", root.update-version) : "";
+                        hovered: upd-ta.has-hover;
+                    }
+                }
+                NavItem { text: @tr("Settings"); icon: Icons.gear; collapsed: root.sidebar-collapsed; active: root.page == 3 || root.page == 4; clicked => { root.page = 3; } }
                 Rectangle { height: 6px; }
                 Divider { }
                 // Connection status; only the dot remains when collapsed.
@@ -1187,7 +1296,38 @@ export component AppWindow inherits Window {
             padding-top: 20px;
             spacing: 16px;
 
-            if !root.device-ready : Rectangle {
+            if root.udev-update-notice && root.page != 4 : Rectangle {
+                border-radius: 8px;
+                background: Theme.accent-dim;
+                border-width: 1px;
+                border-color: #8b7cf866;
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 12px;
+                    spacing: 10px;
+                    Rectangle {
+                        width: 18px;
+                        Icon { y: (parent.height - self.height) / 2; commands: Icons.info; stroke: Theme.accent; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("FIFINE Lite updated. The bundled 70-fifine-lite.rules changed — reinstall it into /etc/udev/rules.d/ if your device does not connect.");
+                        color: Theme.text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                    Button {
+                        text: @tr("Dismiss");
+                        clicked => {
+                            root.udev-update-notice = false;
+                            root.udev-notice-dismissed();
+                        }
+                    }
+                }
+            }
+
+            if !root.device-ready && root.page != 4 : Rectangle {
                 border-radius: 8px;
                 background: #f5a52414;
                 border-width: 1px;
@@ -1208,13 +1348,28 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                         vertical-alignment: center;
                     }
+                    Button {
+                        text: @tr("Retry connection");
+                        clicked => { root.diag-retry(); }
+                    }
+                    Button {
+                        text: @tr("Diagnostics");
+                        clicked => { root.diag-open(); }
+                    }
                 }
             }
 
             // ═════════ Mixer ═════════
             if root.page == 0 : VerticalLayout {
                 spacing: 16px;
-                PageHeader { title: @tr("Mixer"); }
+                PageHeader {
+                    title: @tr("Mixer");
+                    if root.device-ready || root.device-unsupported : Button {
+                        text: @tr("Device details");
+                        icon: Icons.info;
+                        clicked => { root.tech-card-requested(); }
+                    }
+                }
 
                 HorizontalLayout {
                     spacing: 16px;
@@ -1656,6 +1811,11 @@ export component AppWindow inherits Window {
                 alignment: start;
                 PageHeader {
                     title: @tr("Lighting");
+                    if root.device-ready || root.device-unsupported : Button {
+                        text: @tr("Device details");
+                        icon: Icons.info;
+                        clicked => { root.tech-card-requested(); }
+                    }
                     if root.has-light-switch : VerticalLayout {
                         alignment: center;
                         Switch {
@@ -1685,11 +1845,56 @@ export component AppWindow inherits Window {
                             Rectangle { horizontal-stretch: 1; }
                         }
 
-                        if root.light-mode == 0 && root.pattern-count == 0 : Text {
-                            text: root.is-boom-arm ? @tr("The boom arm returns to its built-in effect a few seconds after you select Built-in or quit the app.") : @tr("This model switches its built-in effects with the button on the microphone.");
-                            color: Theme.text-3;
-                            font-size: 12px;
-                            wrap: word-wrap;
+                        if root.has-custom-light : HorizontalLayout {
+                            spacing: 8px;
+                            Select {
+                                width: 170px;
+                                model: root.light-preset-names;
+                                current-index <=> root.light-preset-index;
+                                enabled: root.light-preset-names.length > 0;
+                                selected(i) => { root.light-preset-selected(i); }
+                            }
+                            TextField {
+                                width: 170px;
+                                text <=> root.light-preset-draft;
+                                placeholder: @tr("Preset name");
+                                accepted(name) => { root.light-preset-saved(name); }
+                            }
+                            Button {
+                                text: @tr("Save");
+                                enabled: root.light-preset-draft != "";
+                                clicked => { root.light-preset-saved(root.light-preset-draft); }
+                            }
+                            if root.light-preset-index >= 0 : Button {
+                                icon: Icons.trash;
+                                tip: @tr("Delete selected preset");
+                                clicked => { root.light-preset-deleted(root.light-preset-index); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+
+                        if root.light-mode == 0 && root.pattern-count == 0 : VerticalLayout {
+                            spacing: 12px;
+                            if (root.is-boom-arm || root.model-id == "am8") && root.has-image : Rectangle {
+                                height: 148px;
+                                border-radius: 8px;
+                                background: Theme.inset;
+                                Image {
+                                    width: Math.min(parent.width - 32px, root.model-image.width * 1px);
+                                    height: Math.min(parent.height - 20px, root.model-image.height * 1px);
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    source: root.model-image;
+                                    image-fit: contain;
+                                    opacity: root.device-ready ? 1 : 0.35;
+                                }
+                            }
+                            Text {
+                                text: root.is-boom-arm ? @tr("The boom arm returns to its built-in effect a few seconds after you select Built-in or quit the app.") : @tr("This model switches its built-in effects with the button on the microphone.");
+                                color: Theme.text-3;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
                         }
 
                         // Built-in effects
@@ -1724,6 +1929,7 @@ export component AppWindow inherits Window {
                             spacing: 28px;
                             VerticalLayout {
                                 alignment: start;
+                                spacing: 12px;
                                 LedRing {
                                     colors: root.ring-colors;
                                     strip: root.is-boom-arm;
@@ -1735,6 +1941,21 @@ export component AppWindow inherits Window {
                                     text: @tr("From base to microphone");
                                     color: Theme.text-3;
                                     font-size: 12px;
+                                }
+                                if (root.is-boom-arm || root.model-id == "am8") && root.has-image : Rectangle {
+                                    width: 184px;
+                                    height: 132px;
+                                    border-radius: 8px;
+                                    background: Theme.inset;
+                                    Image {
+                                        width: Math.min(parent.width - 24px, root.model-image.width * 1px);
+                                        height: Math.min(parent.height - 16px, root.model-image.height * 1px);
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        source: root.model-image;
+                                        image-fit: contain;
+                                        opacity: root.device-ready ? 1 : 0.35;
+                                    }
                                 }
                             }
                             VerticalLayout {
@@ -1765,17 +1986,31 @@ export component AppWindow inherits Window {
 
                                 if root.light-mode == 2 : ChoiceGrid {
                                     columns: root.is-boom-arm ? 3 : 4;
-                                    items: root.is-boom-arm ? [@tr("Breathing"), @tr("Rainbow"), @tr("Gradient")] : [@tr("Breathing"), @tr("Rainbow"), @tr("Gradient"), @tr("Voice")];
-                                    tips: [
+                                    items: root.is-boom-arm
+                                        ? [@tr("Breathing"), @tr("Rainbow"), @tr("Gradient"), @tr("Comet"), @tr("Wave"), @tr("Sparkle")]
+                                        : [@tr("Breathing"), @tr("Rainbow"), @tr("Gradient"), @tr("Voice"), @tr("Comet"), @tr("Wave"), @tr("Sparkle")];
+                                    tips: root.is-boom-arm ? [
+                                        @tr("The LEDs slowly fade in and out."),
+                                        @tr("The whole spectrum runs across the LEDs."),
+                                        @tr("Two colours flow into each other."),
+                                        @tr("A bright comet with a fading tail sweeps across the LEDs."),
+                                        @tr("A smooth two-colour wave flows across the LEDs."),
+                                        @tr("Individual LEDs shimmer gently like fireflies.")
+                                    ] : [
                                         @tr("The ring slowly fades in and out."),
                                         @tr("The whole spectrum runs around the ring."),
                                         @tr("Two colours flow into each other around the ring."),
-                                        root.on-linux ? @tr("The louder you speak, the more LEDs light up. This mode uses the microphone.") : @tr("The louder you speak, the more LEDs light up.\nWindows shows the microphone as in use meanwhile.")
+                                        root.on-linux ? @tr("The louder you speak, the more LEDs light up. This mode uses the microphone.") : @tr("The louder you speak, the more LEDs light up.\nWindows shows the microphone as in use meanwhile."),
+                                        @tr("A bright comet with a fading tail sweeps around the ring."),
+                                        @tr("A smooth two-colour wave flows around the ring."),
+                                        @tr("Individual LEDs shimmer gently like fireflies.")
                                     ];
-                                    selected-index: root.anim-index;
+                                    selected-index: root.is-boom-arm
+                                        ? (root.anim-index > 3 ? root.anim-index - 1 : root.anim-index)
+                                        : root.anim-index;
                                     enabled: root.light-usable;
                                     picked(i) => {
-                                        root.anim-index = i;
+                                        root.anim-index = (root.is-boom-arm && i >= 3) ? i + 1 : i;
                                         root.light-config-changed();
                                     }
                                 }
@@ -1793,7 +2028,23 @@ export component AppWindow inherits Window {
                                     Text { width: 44px; text: "×" + Math.round(root.anim-speed * 10) / 10; color: Theme.text-3; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
                                 }
 
-                                // Rainbow uses no colour of its own.
+                                // Rainbow adjusts brightness without picking a single hue.
+                                if root.light-mode == 2 && root.anim-index == 1 : Labeled {
+                                    label: @tr("Brightness");
+                                    ColorSlider {
+                                        horizontal-stretch: 1;
+                                        value: root.custom-value;
+                                        knob-color: hsv(0, 0, Math.clamp(root.custom-value, 0.05, 1));
+                                        track: @linear-gradient(90deg, #101010 0%, #ffffff 100%);
+                                        enabled: root.light-usable;
+                                        moved(v) => {
+                                            root.custom-value = Math.max(v, 0.05);
+                                            root.light-config-changed();
+                                        }
+                                    }
+                                    Text { width: 44px; text: Math.round(root.custom-value * 100) + "%"; color: Theme.text-3; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+                                }
+
                                 if !(root.light-mode == 2 && root.anim-index == 1) : ColorPicker {
                                     hue <=> root.custom-hue;
                                     sat <=> root.custom-sat;
@@ -1801,7 +2052,7 @@ export component AppWindow inherits Window {
                                     enabled: root.light-usable;
                                     changed => { root.light-config-changed(); }
                                 }
-                                if root.light-mode == 2 && root.anim-index == 2 : Labeled {
+                                if root.light-mode == 2 && (root.anim-index == 2 || root.anim-index == 5) : Labeled {
                                     label: @tr("Second colour");
                                     ColorSlider {
                                         horizontal-stretch: 1;
@@ -1863,6 +2114,54 @@ export component AppWindow inherits Window {
                                 selected(i) => { root.language-changed(i); }
                             }
                         }
+                        Divider { }
+                        SettingRow {
+                            title: @tr("Microphone input (level meter)");
+                            tip: @tr("Use Auto unless you renamed your microphone in the OS sound settings.");
+                            Select {
+                                width: 220px;
+                                model: root.audio-input-names;
+                                current-index <=> root.audio-input-index;
+                                selected(i) => { root.audio-input-changed(i); }
+                            }
+                            Button {
+                                text: @tr("Refresh");
+                                clicked => { root.audio-inputs-refresh(); }
+                            }
+                        }
+                        Divider { }
+                        SettingRow {
+                            title: @tr("Check for updates automatically");
+                            tip: @tr("Checks GitHub Releases at most once per day on startup. Downloads are verified with SHA-256.");
+                            VerticalLayout {
+                                alignment: center;
+                                Switch {
+                                    checked <=> root.auto-check-updates;
+                                    toggled(on) => { root.auto-updates-toggled(on); }
+                                }
+                            }
+                        }
+                        Divider { }
+                        SettingRow {
+                            title: @tr("Updates");
+                            Text {
+                                height: 32px;
+                                text: root.update-status-text;
+                                color: root.update-available ? Theme.accent : Theme.text-3;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            if root.update-available : Button {
+                                text: @tr("Update…");
+                                kind: "primary";
+                                clicked => { root.update-dialog-open = true; }
+                            }
+                            Button {
+                                text: root.update-checking ? @tr("Checking…") : @tr("Check now");
+                                enabled: !root.update-checking && !root.update-downloading;
+                                clicked => { root.check-updates-requested(); }
+                            }
+                        }
                         if root.has-reset : Divider { }
                         if root.has-reset : SettingRow {
                             title: @tr("Microphone factory settings");
@@ -1874,6 +2173,16 @@ export component AppWindow inherits Window {
                                 clicked => { root.confirm-reset = true; }
                             }
                         }
+                        Divider { }
+                        SettingRow {
+                            title: @tr("Diagnostics");
+                            tip: @tr("Inspect detected FIFINE USB/HID interfaces and export an anonymized English report. Available without a connected microphone.");
+                            Button {
+                                text: @tr("Diagnostics");
+                                icon: Icons.info;
+                                clicked => { root.diag-open(); }
+                            }
+                        }
                     }
                 }
                 Rectangle { vertical-stretch: 1; }
@@ -1881,6 +2190,176 @@ export component AppWindow inherits Window {
                     text: "FIFINE Lite " + root.app-version;
                     color: Theme.text-3;
                     font-size: 11px;
+                }
+            }
+
+            // ═════════ Diagnostics (UI localized; exported report strictly English) ═════════
+            if root.page == 4 : VerticalLayout {
+                spacing: 12px;
+                PageHeader {
+                    title: @tr("Diagnostics");
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: Theme.control;
+                        border-width: 1px;
+                        border-color: Theme.line-strong;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.diag-running ? @tr("Collecting…") : root.diag-mode-label;
+                                color: root.diag-running ? Theme.amber : Theme.text-2;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Button {
+                        text: @tr("Back");
+                        clicked => { root.page = 3; }
+                    }
+                }
+
+                // Actions
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: @tr("Rescan");
+                        enabled: !root.diag-running;
+                        clicked => { root.diag-rescan(); }
+                    }
+                    Button {
+                        text: @tr("Retry connection");
+                        enabled: !root.diag-running;
+                        clicked => { root.diag-retry(); }
+                    }
+                    Button {
+                        text: @tr("Extended diagnostics…");
+                        enabled: !root.diag-running;
+                        tip: @tr("Shows what will be checked before running read-only HID open and status probes.");
+                        clicked => { root.diag-extended-prompt = true; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: @tr("Copy report");
+                        kind: "primary";
+                        enabled: !root.diag-running && root.diag-report-text != "";
+                        clicked => { root.diag-copy(); }
+                    }
+                    Button {
+                        text: @tr("Save report");
+                        icon: Icons.export;
+                        enabled: !root.diag-running && root.diag-report-text != "";
+                        clicked => { root.diag-save(); }
+                    }
+                }
+
+                if root.diag-feedback != "" : Text {
+                    text: root.diag-feedback;
+                    color: Theme.green;
+                    font-size: 12px;
+                }
+
+                // System & detected device summary
+                Panel {
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: root.diag-system-summary != "" ? root.diag-system-summary : @tr("Collecting system information…");
+                            color: Theme.text-2;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.diag-devices.length == 0 && !root.diag-running : Text {
+                            text: @tr("No FIFINE USB devices (VID 3142) detected.");
+                            color: Theme.amber;
+                            font-size: 12px;
+                        }
+                        for dev in root.diag-devices : Rectangle {
+                            border-radius: 6px;
+                            background: Theme.inset;
+                            border-width: 1px;
+                            border-color: dev.severity == 2 ? #e5484d55 : dev.severity == 1 ? #f5a52455 : #3dd68c44;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: dev.title;
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: dev.status;
+                                        color: dev.severity == 2 ? Theme.red : dev.severity == 1 ? Theme.amber : Theme.green;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                }
+                                Text {
+                                    text: dev.detail;
+                                    color: Theme.text-2;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if dev.hint != "" : Text {
+                                    text: dev.hint;
+                                    color: Theme.amber;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Anonymized report preview (exact English text used by Copy report and Save report)
+                Panel {
+                    vertical-stretch: 1;
+                    min-height: 180px;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            SectionLabel { text: @tr("REPORT PREVIEW (ANONYMIZED, ENGLISH)"); horizontal-stretch: 1; }
+                            Text {
+                                text: @tr("No serial numbers, usernames, paths, or audio capture");
+                                color: Theme.text-3;
+                                font-size: 11px;
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 6px;
+                            background: Theme.inset;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            clip: true;
+                            Flickable {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                height: parent.height - 16px;
+                                content-height: preview-text.preferred-height + 16px;
+                                preview-text := Text {
+                                    width: parent.width;
+                                    text: root.diag-report-text != "" ? root.diag-report-text : @tr("Running standard diagnostics…");
+                                    color: Theme.text-2;
+                                    font-size: 12px;
+                                    font-family: "Consolas";
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1969,8 +2448,218 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Connected device technical card (UI labels localized; technical values kept exact)
+    if root.tech-card-open : Dialog {
+        dialog-width: 460px;
+        dismissed => { root.tech-card-open = false; }
+        Text { text: @tr("Device Technical Details"); color: Theme.text; font-size: 15px; font-weight: 600; }
+        Panel {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    Text { width: 170px; text: @tr("Model"); color: Theme.text-3; font-size: 12px; }
+                    Text { horizontal-stretch: 1; text: root.tech-model; color: Theme.text; font-size: 12px; font-weight: 600; wrap: word-wrap; }
+                }
+                HorizontalLayout {
+                    Text { width: 170px; text: "USB PID"; color: Theme.text-3; font-size: 12px; }
+                    Text { horizontal-stretch: 1; text: root.tech-pid; color: Theme.text; font-size: 12px; font-family: "Consolas"; }
+                }
+                HorizontalLayout {
+                    Text { width: 170px; text: @tr("USB revision (bcdDevice)"); color: Theme.text-3; font-size: 12px; }
+                    Text { horizontal-stretch: 1; text: root.tech-bcd; color: Theme.text; font-size: 12px; font-family: "Consolas"; }
+                }
+                HorizontalLayout {
+                    Text { width: 170px; text: @tr("Firmware"); color: Theme.text-3; font-size: 12px; }
+                    Text { horizontal-stretch: 1; text: root.tech-firmware; color: Theme.text; font-size: 12px; font-family: "Consolas"; }
+                }
+                HorizontalLayout {
+                    Text { width: 170px; text: @tr("Available features"); color: Theme.text-3; font-size: 12px; }
+                    Text { horizontal-stretch: 1; text: root.tech-features; color: Theme.text-2; font-size: 12px; wrap: word-wrap; }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-top: 4px;
+            spacing: 8px;
+            alignment: end;
+            Button {
+                text: @tr("Diagnostics");
+                clicked => {
+                    root.tech-card-open = false;
+                    root.diag-open();
+                }
+            }
+            Button {
+                text: @tr("Close");
+                kind: "primary";
+                clicked => { root.tech-card-open = false; }
+            }
+        }
+    }
+
+    // Extended diagnostics disclosure dialog
+    if root.diag-extended-prompt : Dialog {
+        dialog-width: 520px;
+        dismissed => { root.diag-extended-prompt = false; }
+        Text { text: @tr("Run Extended Diagnostics?"); color: Theme.text; font-size: 15px; font-weight: 600; }
+        Text { text: root.diag-extended-summary; color: Theme.text-2; font-size: 13px; wrap: word-wrap; }
+        Panel {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 6px;
+                SectionLabel { text: @tr("WILL CHECK (READ-ONLY)"); }
+                for item in root.diag-extended-will : Text {
+                    text: "- " + item;
+                    color: Theme.text-2;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 4px; }
+                SectionLabel { text: @tr("WILL NOT DO"); }
+                for item in root.diag-extended-wont : Text {
+                    text: "- " + item;
+                    color: Theme.text-3;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-top: 4px;
+            spacing: 8px;
+            alignment: end;
+            Button { text: @tr("Cancel"); clicked => { root.diag-extended-prompt = false; } }
+            Button {
+                text: @tr("Run extended check");
+                kind: "primary";
+                clicked => {
+                    root.diag-extended-prompt = false;
+                    root.diag-run-extended();
+                }
+            }
+        }
+    }
+
+    // Update dialog
+    if root.update-dialog-open : Dialog {
+        dialog-width: 500px;
+        dismissed => {
+            if !root.update-downloading {
+                root.update-dialog-open = false;
+            }
+        }
+        Text {
+            text: @tr("Update available: {}", root.update-version);
+            color: Theme.text;
+            font-size: 15px;
+            font-weight: 600;
+        }
+        Text {
+            text: "FIFINE Lite " + root.app-version + " → " + root.update-version;
+            color: Theme.text-2;
+            font-size: 12px;
+        }
+        if root.update-notes != "" : Rectangle {
+            height: 150px;
+            border-radius: 6px;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.line;
+            clip: true;
+            Flickable {
+                x: 10px;
+                y: 8px;
+                width: parent.width - 20px;
+                height: parent.height - 16px;
+                content-height: notes-text.preferred-height + 12px;
+                notes-text := Text {
+                    width: parent.width;
+                    text: root.update-notes;
+                    color: Theme.text-2;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        if root.update-downloading || root.update-progress-text != "" : VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: root.update-progress-text;
+                color: Theme.text-2;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if root.update-downloading : Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.control;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * Math.clamp(root.update-progress, 0, 1);
+                    height: parent.height;
+                    border-radius: 3px;
+                    background: Theme.accent;
+                }
+            }
+        }
+        if root.update-install-cmd != "" : Panel {
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                Text {
+                    text: root.update-saved-path;
+                    color: Theme.text-3;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.update-install-cmd;
+                    color: Theme.text;
+                    font-size: 12px;
+                    font-family: "Consolas";
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: @tr("Copy command");
+                        clicked => { root.update-copy-command(); }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-top: 6px;
+            spacing: 8px;
+            Button {
+                text: "GitHub";
+                enabled: !root.update-downloading;
+                clicked => { root.update-open-release-page(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if !root.update-downloading : Button {
+                text: @tr("Skip");
+                clicked => {
+                    root.update-dialog-open = false;
+                    root.update-skip-requested();
+                }
+            }
+            if !root.update-downloading : Button {
+                text: @tr("Later");
+                clicked => { root.update-dialog-open = false; }
+            }
+            Button {
+                text: root.update-can-self-install ? @tr("Update now") : @tr("Download package");
+                kind: "primary";
+                enabled: !root.update-downloading;
+                clicked => { root.update-install-requested(); }
+            }
+        }
+    }
+
     // Tooltip
-    if Tip.text != "" && !root.close-prompt && !root.confirm-reset : Rectangle {
+    if Tip.text != "" && !root.close-prompt && !root.confirm-reset && !root.tech-card-open && !root.diag-extended-prompt && !root.update-dialog-open : Rectangle {
         property <length> w: Math.min(tip-measure.preferred-width, 300px) + 20px;
         property <length> below: Tip.y + Tip.anchor-height + 6px;
         x: Math.clamp(Tip.x - self.w / 2, 8px, root.width - self.w - 8px);

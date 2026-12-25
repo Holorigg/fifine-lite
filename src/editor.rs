@@ -1,6 +1,11 @@
 use crate::eq::{Presets, import_genie_json};
 use crate::i18n::tr;
 use crate::protocol::{EqChannel, EqPoint, eq_report};
+use std::time::{Duration, Instant};
+
+/// How long the UI waits for an alternating EQ channel report before showing a timeout
+/// and allowing the user to retry reading.
+pub const EQ_CHANNEL_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn out_of_range() -> String {
     tr("The value is outside the supported range", "Значение вне допустимого диапазона").to_owned()
@@ -17,6 +22,8 @@ struct ChannelState {
     preset_index: usize,
     base_preset_index: usize,
     custom: Option<Vec<EqPoint>>,
+    waiting_since: Option<Instant>,
+    timeout_notified: bool,
 }
 
 pub struct EqEditor {
@@ -54,12 +61,54 @@ impl EqEditor {
 
     pub fn receive_device(&mut self, channel: EqChannel, points: Vec<EqPoint>) -> bool {
         let state = &mut self.channels[Self::index(channel)];
+        state.waiting_since = None;
+        state.timeout_notified = false;
         if state.device_default.is_none() {
             state.device_default = Some(points.clone());
             state.current = points;
             return channel == self.channel;
         }
         false
+    }
+
+    /// Starts (or keeps) the wait timer for `channel` if it has not been read yet.
+    pub fn begin_waiting(&mut self, channel: EqChannel, now: Instant) {
+        let state = &mut self.channels[Self::index(channel)];
+        if state.device_default.is_none() && state.waiting_since.is_none() {
+            state.waiting_since = Some(now);
+            state.timeout_notified = false;
+        }
+    }
+
+    /// True if the active channel is still waiting past [`EQ_CHANNEL_TIMEOUT`].
+    pub fn channel_timed_out(&self, now: Instant) -> bool {
+        let state = self.active();
+        state.device_default.is_none()
+            && state
+                .waiting_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= EQ_CHANNEL_TIMEOUT)
+    }
+
+    /// Returns `true` once per timeout episode so the UI does not spam the status banner.
+    pub fn take_timeout_notification(&mut self, now: Instant) -> bool {
+        if !self.channel_timed_out(now) {
+            return false;
+        }
+        let state = self.active_mut();
+        if state.timeout_notified {
+            return false;
+        }
+        state.timeout_notified = true;
+        true
+    }
+
+    /// Resets the wait state for the active channel so the user can retry reading it.
+    pub fn retry_active_channel(&mut self, now: Instant) {
+        let state = self.active_mut();
+        if state.device_default.is_none() {
+            state.waiting_since = Some(now);
+            state.timeout_notified = false;
+        }
     }
 
     /// Forgets what was read from the microphone, so the next state report is taken as
@@ -221,5 +270,32 @@ mod tests {
         assert_eq!(editor.points(), mic);
         editor.choose_channel(EqChannel::Output);
         assert_eq!(editor.points(), output);
+    }
+
+    #[test]
+    fn second_channel_eq_times_out_and_allows_retry() {
+        let mut editor = EqEditor::new().unwrap();
+        let t0 = Instant::now();
+        editor.receive_device(EqChannel::Microphone, Vec::new());
+        editor.choose_channel(EqChannel::Output);
+        editor.begin_waiting(EqChannel::Output, t0);
+
+        assert!(!editor.loaded());
+        assert!(!editor.channel_timed_out(t0 + Duration::from_secs(5)));
+        assert!(editor.channel_timed_out(t0 + EQ_CHANNEL_TIMEOUT));
+        assert!(editor.take_timeout_notification(t0 + EQ_CHANNEL_TIMEOUT));
+        // Second call during the same timeout episode does not repeat the notification.
+        assert!(!editor.take_timeout_notification(t0 + EQ_CHANNEL_TIMEOUT + Duration::from_secs(1)));
+
+        // Retrying restarts the timer cleanly.
+        let t1 = t0 + EQ_CHANNEL_TIMEOUT + Duration::from_secs(2);
+        editor.retry_active_channel(t1);
+        assert!(!editor.channel_timed_out(t1 + Duration::from_secs(1)));
+        assert!(editor.take_timeout_notification(t1 + EQ_CHANNEL_TIMEOUT));
+
+        // Receiving the channel clears the timeout state.
+        editor.receive_device(EqChannel::Output, Vec::new());
+        assert!(editor.loaded());
+        assert!(!editor.channel_timed_out(t1 + EQ_CHANNEL_TIMEOUT + Duration::from_secs(10)));
     }
 }

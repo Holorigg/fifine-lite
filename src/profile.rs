@@ -92,6 +92,27 @@ pub struct Profile {
     pub layout: Option<Layout>,
 }
 
+/// Byte order for per-LED colour frames on the USB wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorOrder {
+    Rgb,
+    Bgr,
+}
+
+/// Wire encoding of custom LED colour frames for a specific model/revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFormat {
+    pub color_order: ColorOrder,
+    pub reverse_leds: bool,
+}
+
+impl FrameFormat {
+    pub const RGB_FORWARD: Self = Self {
+        color_order: ColorOrder::Rgb,
+        reverse_leds: false,
+    };
+}
+
 impl Profile {
     pub fn is_boom_arm(&self) -> bool {
         self.id == BM88_PRO_ID
@@ -99,6 +120,25 @@ impl Profile {
 
     pub fn is_am8(&self) -> bool {
         self.product_id == 0xa010
+    }
+
+    /// Returns the wire colour/LED order for this profile and USB product ID.
+    ///
+    /// AM9 uses BGR; A9 `02A9` uses BGR with reversed LED order (8..0) matching Genie 1.6.84.
+    /// Unconfirmed alias revisions (such as A9 `01A9`) keep default RGB forward until verified
+    /// on hardware.
+    pub fn frame_format(&self, product_id: u16) -> FrameFormat {
+        match (self.id, product_id) {
+            ("am9", _) => FrameFormat {
+                color_order: ColorOrder::Bgr,
+                reverse_leds: false,
+            },
+            ("a9", 0x02a9) => FrameFormat {
+                color_order: ColorOrder::Bgr,
+                reverse_leds: true,
+            },
+            _ => FrameFormat::RGB_FORWARD,
+        }
     }
 }
 
@@ -161,6 +201,32 @@ impl PartialEq for Profile {
     }
 }
 
+impl Eq for Profile {}
+
+/// How a USB product ID matches the known FIFINE profile table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileMatch {
+    /// Product ID directly listed in the profile table.
+    Exact(&'static Profile),
+    /// Unconfirmed alias product ID mapped to an existing profile (for example A9 0x01A9).
+    Alias(&'static Profile),
+    /// VID 3142 device with an unknown product ID.
+    Unknown,
+}
+
+impl ProfileMatch {
+    pub fn profile(self) -> Option<&'static Profile> {
+        match self {
+            ProfileMatch::Exact(profile) | ProfileMatch::Alias(profile) => Some(profile),
+            ProfileMatch::Unknown => None,
+        }
+    }
+
+    pub fn is_confirmed_revision(self) -> bool {
+        matches!(self, ProfileMatch::Exact(_))
+    }
+}
+
 pub static PROFILES: [Profile; 7] = [
     Profile {
         id: "am8pro",
@@ -201,7 +267,7 @@ pub static PROFILES: [Profile; 7] = [
         product_id: 0xa009,
         verified: false,
         leds: 12,
-        patterns: 15,
+        patterns: 12,
         holds_custom_light: false,
         noise_levels: 1,
         volume_max: 0,
@@ -225,7 +291,7 @@ pub static PROFILES: [Profile; 7] = [
         product_id: 0x02a9,
         verified: false,
         leds: 9,
-        patterns: 15,
+        patterns: 11,
         holds_custom_light: false,
         noise_levels: 1,
         volume_max: 0,
@@ -330,12 +396,19 @@ pub static PROFILES: [Profile; 7] = [
     },
 ];
 
-pub fn by_product_id(product_id: u16) -> Option<&'static Profile> {
-    // Genie lists 02a9. The A9 reported in issue #5 uses 01a9.
+pub fn match_product_id(product_id: u16) -> ProfileMatch {
+    // Genie lists 02a9. The A9 reported in issue #5 uses 01a9 (unconfirmed compatibility).
     if product_id == 0x01a9 {
-        return by_id("a9");
+        return by_id("a9").map_or(ProfileMatch::Unknown, ProfileMatch::Alias);
     }
-    PROFILES.iter().find(|profile| profile.product_id == product_id)
+    PROFILES
+        .iter()
+        .find(|profile| profile.product_id == product_id)
+        .map_or(ProfileMatch::Unknown, ProfileMatch::Exact)
+}
+
+pub fn by_product_id(product_id: u16) -> Option<&'static Profile> {
+    match_product_id(product_id).profile()
 }
 
 pub fn by_id(id: &str) -> Option<&'static Profile> {
@@ -377,5 +450,34 @@ mod tests {
         assert_eq!(am8.leds, 12);
         assert!(!am8.has_reset && !am8.has_eq && am8.codes.mute.is_none());
         assert!(!by_product_id(0x01a8).unwrap().is_am8());
+    }
+
+    #[test]
+    fn am9_and_a9_pattern_limits_and_frame_formats_match_plan() {
+        let am8pro = by_id("am8pro").unwrap();
+        let am9 = by_id("am9").unwrap();
+        let a9 = by_id("a9").unwrap();
+
+        assert_eq!(am8pro.patterns, 15);
+        assert_eq!(am9.patterns, 12);
+        assert_eq!(a9.patterns, 11);
+
+        assert_eq!(am8pro.frame_format(0x01a8), FrameFormat::RGB_FORWARD);
+        assert_eq!(
+            am9.frame_format(0xa009),
+            FrameFormat {
+                color_order: ColorOrder::Bgr,
+                reverse_leds: false,
+            }
+        );
+        assert_eq!(
+            a9.frame_format(0x02a9),
+            FrameFormat {
+                color_order: ColorOrder::Bgr,
+                reverse_leds: true,
+            }
+        );
+        // Unconfirmed A9 01A9 alias must not inherit BGR/reverse automatically.
+        assert_eq!(a9.frame_format(0x01a9), FrameFormat::RGB_FORWARD);
     }
 }

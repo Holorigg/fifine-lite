@@ -1,6 +1,6 @@
 //! HID reports for fifine microphones and BM88 Pro lighting.
 use crate::light::Frame;
-use crate::profile::{BM88_PRO_LEDS, Codes, Field, Layout, MIC_MAX_LEDS};
+use crate::profile::{BM88_PRO_LEDS, Codes, ColorOrder, Field, FrameFormat, Layout, MIC_MAX_LEDS};
 use serde::{Deserialize, Serialize};
 
 /// A setting the app can change. Models support different subsets.
@@ -55,13 +55,28 @@ pub const QUERY_REPORT: [u8; 6] = [0, 0xa5, 0x5a, 0xfe, 0x00, 0x16];
 /// Lower numbers are built-in effects. Selecting 16 makes the last frame stick.
 pub const PATTERN_CUSTOM: u8 = 16;
 
-/// One colour per LED, matching Genie's Render(): A5 5A FE len 0B n, n×RGB, 16.
+/// One colour per LED, matching Genie's Render(): A5 5A FE len 0B n, n×(RGB or BGR), 16.
 /// Sent with report ID 0 and padded to the 256-byte transfer like the EQ report.
 pub fn frame_report(frame: &Frame, leds: usize) -> Vec<u8> {
+    frame_report_with_format(frame, leds, FrameFormat::RGB_FORWARD)
+}
+
+/// Encodes a per-LED frame using model/revision-specific colour byte order and LED direction.
+pub fn frame_report_with_format(frame: &Frame, leds: usize, format: FrameFormat) -> Vec<u8> {
     let leds = leds.min(MIC_MAX_LEDS);
     let mut bytes = vec![0, 0xa5, 0x5a, 0xfe, (2 + 3 * leds) as u8, 0x0b, leds as u8];
-    for rgb in &frame[..leds] {
-        bytes.extend_from_slice(rgb);
+    let mut push_led = |[r, g, b]: [u8; 3]| match format.color_order {
+        ColorOrder::Rgb => bytes.extend_from_slice(&[r, g, b]),
+        ColorOrder::Bgr => bytes.extend_from_slice(&[b, g, r]),
+    };
+    if format.reverse_leds {
+        for &rgb in frame[..leds].iter().rev() {
+            push_led(rgb);
+        }
+    } else {
+        for &rgb in &frame[..leds] {
+            push_led(rgb);
+        }
     }
     bytes.push(0x16);
     bytes.resize(257, 0);
@@ -255,6 +270,32 @@ mod tests {
         let packet = frame_report(&[[1, 2, 3]; MAX_LEDS], 9);
         assert_eq!(&packet[..7], &[0, 0xa5, 0x5a, 0xfe, 29, 0x0b, 9]);
         assert_eq!(packet[7 + 27], 0x16);
+    }
+
+    #[test]
+    fn am9_and_a9_02a9_frame_packets_apply_bgr_and_reverse_led_order() {
+        let frame = std::array::from_fn(|i| [i as u8 + 1, 0x40 + i as u8, 0x80 + i as u8]);
+        let am9 = by_id("am9").unwrap();
+        let am9_packet = frame_report_with_format(&frame, am9.leds, am9.frame_format(0xa009));
+        assert_eq!(&am9_packet[..7], &[0, 0xa5, 0x5a, 0xfe, 0x26, 0x0b, 12]);
+        // LED 0 is encoded as [B, G, R]
+        assert_eq!(&am9_packet[7..10], &[frame[0][2], frame[0][1], frame[0][0]]);
+        // LED 11 is encoded last as [B, G, R]
+        assert_eq!(&am9_packet[40..43], &[frame[11][2], frame[11][1], frame[11][0]]);
+        assert_eq!(am9_packet[43], 0x16);
+
+        let a9 = by_id("a9").unwrap();
+        let a9_02a9 = frame_report_with_format(&frame, a9.leds, a9.frame_format(0x02a9));
+        assert_eq!(&a9_02a9[..7], &[0, 0xa5, 0x5a, 0xfe, 29, 0x0b, 9]);
+        // First wire triplet is LED 8 in BGR order; last wire triplet is LED 0 in BGR order.
+        assert_eq!(&a9_02a9[7..10], &[frame[8][2], frame[8][1], frame[8][0]]);
+        assert_eq!(&a9_02a9[31..34], &[frame[0][2], frame[0][1], frame[0][0]]);
+        assert_eq!(a9_02a9[34], 0x16);
+
+        // Unconfirmed A9 01A9 stays RGB forward.
+        let a9_01a9 = frame_report_with_format(&frame, a9.leds, a9.frame_format(0x01a9));
+        assert_eq!(&a9_01a9[7..10], &[frame[0][0], frame[0][1], frame[0][2]]);
+        assert_eq!(&a9_01a9[31..34], &[frame[8][0], frame[8][1], frame[8][2]]);
     }
 
     #[test]

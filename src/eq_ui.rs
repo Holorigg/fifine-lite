@@ -10,7 +10,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, 
 use std::{
     rc::Rc,
     sync::{Arc, Mutex, mpsc::Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Device filter codes in the order of the "filter type" list: bell, low shelf,
@@ -140,13 +140,26 @@ pub fn wire(ui: &AppWindow, editor: Arc<Mutex<EqEditor>>, writer: Sender<WriteCo
     });
     let state = controls.clone();
     ui.on_eq_channel_changed(move |index| {
-        let mut editor = state.editor.lock().unwrap();
-        editor.choose_channel(if index == 1 {
+        let target = if index == 1 {
             EqChannel::Microphone
         } else {
             EqChannel::Output
-        });
+        };
+        let mut editor = state.editor.lock().unwrap();
+        let now = Instant::now();
+        let reclicked_unloaded = editor.channel == target && !editor.loaded();
+        editor.choose_channel(target);
+        if reclicked_unloaded {
+            editor.retry_active_channel(now);
+            let _ = state.writer.send(WriteCommand::RefreshState);
+        } else {
+            editor.begin_waiting(target, now);
+            if !editor.loaded() {
+                let _ = state.writer.send(WriteCommand::RefreshState);
+            }
+        }
         if let Some(ui) = state.ui.upgrade() {
+            ui.set_error_message("".into());
             refresh(&ui, &editor)
         }
     });

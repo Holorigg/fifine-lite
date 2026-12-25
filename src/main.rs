@@ -7,13 +7,21 @@ mod single_instance;
 mod tray;
 
 use app_settings::{AppSettings, CloseAction, Language, LightSettings, TRAY_FLAG};
-use fifine_lite::device::{DeviceEvent, DeviceInfo, Problem, WriteCommand, spawn_device};
+use fifine_lite::device::{B5ProbeOutcome, DeviceEvent, DeviceInfo, Problem, WriteCommand, spawn_device};
+use fifine_lite::diagnostics::{
+    self, DeviceStatusKind, DiagnosticsMode, DiagnosticsReport, extended_probe_plan, format_report,
+    technical_card_for_device,
+};
 use fifine_lite::editor::EqEditor;
 use fifine_lite::i18n::{self, tr};
-use fifine_lite::level::{Consumer, LevelMonitor};
+use fifine_lite::level::{Consumer, LevelMonitor, list_audio_input_names};
 use fifine_lite::light::LightMode;
 use fifine_lite::profile::{self, BM88_PRO_ID, PROFILES, Profile};
 use fifine_lite::protocol::{DeviceState, PATTERN_CUSTOM, Setting};
+use fifine_lite::updater::{
+    self, CheckOutcome, DownloadProgress, InstallOutcome, RELEASES_PAGE_URL, UpdateInfo,
+    UpdateStage,
+};
 use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -34,9 +42,22 @@ const SETTLE: Duration = Duration::from_millis(1200);
 
 type Hsv = [f32; 3];
 
+enum UpdateUiEvent {
+    CheckDone {
+        manual: bool,
+        result: Result<CheckOutcome, String>,
+    },
+    Progress(DownloadProgress),
+    InstallDone(Result<InstallOutcome, String>),
+}
+
 thread_local! {
     /// Runs on the UI thread for every event from the device thread.
     static ON_DEVICE_EVENT: RefCell<Option<Box<dyn Fn(DeviceEvent)>>> = const { RefCell::new(None) };
+    /// Runs on the UI thread when an async diagnostics collection completes.
+    static ON_DIAGNOSTICS_READY: RefCell<Option<Box<dyn Fn(u64, Option<DiagnosticsReport>)>>> = const { RefCell::new(None) };
+    /// Runs on the UI thread for background update check/download/install events.
+    static ON_UPDATE_EVENT: RefCell<Option<Box<dyn Fn(UpdateUiEvent)>>> = const { RefCell::new(None) };
 }
 
 /// State shared by the handlers; everything here lives on the UI thread.
@@ -49,6 +70,19 @@ struct App {
     profile: Cell<&'static Profile>,
     /// Supported microphones that are plugged in.
     devices: RefCell<Vec<DeviceInfo>>,
+    /// Currently connected or detected-unsupported device, used for the technical card.
+    active_device: RefCell<Option<DeviceInfo>>,
+    /// Latest collected diagnostics report and its exact formatted English text.
+    last_diag_report: RefCell<Option<DiagnosticsReport>>,
+    last_diag_text: RefCell<String>,
+    /// Monotonic counter so stale async diagnostics results are ignored.
+    diag_generation: Cell<u64>,
+    /// Kept alive on the UI thread so X11/Wayland/Windows clipboard ownership persists.
+    clipboard: RefCell<Option<arboard::Clipboard>>,
+    /// Latest update metadata discovered from GitHub Releases.
+    pending_update: RefCell<Option<UpdateInfo>>,
+    /// System audio capture device names matching `audio-input-names[1..]`.
+    audio_inputs: RefCell<Vec<String>>,
     /// The user picked a microphone in this run, so the app stops choosing for them.
     picked: Cell<bool>,
     /// Why there is no connection, kept so the banner can follow a language change.
@@ -60,6 +94,8 @@ struct App {
     last_write: Cell<Option<Instant>>,
     /// A preview of another model is on screen: ignore the real microphone.
     frozen: Cell<bool>,
+    /// Set during factory reset so switching UI back to mode 0 does not re-send the old effect.
+    suppress_pattern_restore: Cell<bool>,
     level: LevelMonitor,
     tray: RefCell<Option<Rc<tray::Tray>>>,
 }
@@ -83,9 +119,36 @@ fn problem_text(problem: &Problem) -> String {
             "AM8 B5 {a}.{b}.{c} — {}", tr("Unverified build. Lighting disabled.", "Сборка не проверена. Подсветка отключена.")
         ),
         Problem::UnsupportedAm8(None) => tr(
-            "Could not read the AM8 firmware version. Close Genie and reconnect the microphone.",
-            "Не удалось прочитать версию прошивки AM8. Закройте Genie и переподключите микрофон.",
+            "Could not read the AM8 firmware version. Close Genie and retry connection.",
+            "Не удалось прочитать версию прошивки AM8. Закройте Genie и повторите подключение.",
         ).to_owned(),
+        Problem::Am8ProbeFailed(outcome) => match outcome {
+            B5ProbeOutcome::SetReportFailed { .. } => tr(
+                "Could not send the AM8 B5 query (SET_REPORT failed). Close Genie and retry connection.",
+                "Не удалось отправить запрос AM8 B5 (ошибка SET_REPORT). Закройте Genie и повторите подключение.",
+            )
+            .to_owned(),
+            B5ProbeOutcome::GetReportFailed { .. } => tr(
+                "Could not read the AM8 B5 response (GET_REPORT failed). Close Genie and retry connection.",
+                "Не удалось прочитать ответ AM8 B5 (ошибка GET_REPORT). Закройте Genie и повторите подключение.",
+            )
+            .to_owned(),
+            B5ProbeOutcome::Timeout => tr(
+                "Timed out waiting for the AM8 B5 firmware response. Close Genie and retry connection.",
+                "Истекло время ожидания ответа AM8 B5. Закройте Genie и повторите подключение.",
+            )
+            .to_owned(),
+            B5ProbeOutcome::ShortResponse { .. } | B5ProbeOutcome::StaleOrUnexpectedResponse { .. } => tr(
+                "Received an incomplete or unexpected AM8 B5 response. Retry connection without restarting Lite.",
+                "Получен неполный или неожиданный ответ AM8 B5. Повторите подключение без перезапуска Lite.",
+            )
+            .to_owned(),
+            _ => tr(
+                "Could not read the AM8 firmware version. Close Genie and retry connection.",
+                "Не удалось прочитать версию прошивки AM8. Закройте Genie и повторите подключение.",
+            )
+            .to_owned(),
+        },
         Problem::CannotOpen(error) => {
             let message = format!("{}: {error}", tr("Could not open the FIFINE device", "Не удалось открыть устройство FIFINE"));
             if cfg!(target_os = "linux") && error.to_ascii_lowercase().contains("permission denied") {
@@ -119,12 +182,20 @@ impl App {
             editor: Arc::new(Mutex::new(EqEditor::new()?)),
             profile: Cell::new(last_profile),
             devices: RefCell::default(),
+            active_device: RefCell::default(),
+            last_diag_report: RefCell::default(),
+            last_diag_text: RefCell::default(),
+            diag_generation: Cell::new(0),
+            clipboard: RefCell::default(),
+            pending_update: RefCell::default(),
+            audio_inputs: RefCell::default(),
             picked: Cell::new(false),
             problem: RefCell::default(),
             leds: RefCell::default(),
             ring: Rc::new(slint::VecModel::default()),
             last_write: Cell::new(None),
             frozen: Cell::new(false),
+            suppress_pattern_restore: Cell::new(false),
             level,
             tray: RefCell::default(),
         })
@@ -168,7 +239,7 @@ impl App {
     fn read_lighting(&self, ui: &AppWindow, light: &mut LightSettings) {
         light.light_mode = ui.get_light_mode().clamp(0, 2) as u8;
         light.per_led = ui.get_per_led();
-        light.animation = ui.get_anim_index().clamp(0, 3) as u8;
+        light.animation = ui.get_anim_index().clamp(0, 6) as u8;
         light.anim_speed = ui.get_anim_speed();
         light.second_hue = ui.get_second_hue();
         light.custom_color = [ui.get_custom_hue(), ui.get_custom_sat(), ui.get_custom_value()];
@@ -209,6 +280,66 @@ impl App {
         ui.set_effect_custom_names(slint::ModelRc::new(slint::VecModel::from(custom)));
     }
 
+    fn show_light_presets(&self, ui: &AppWindow, selected: i32) {
+        let profile = self.profile.get();
+        let names: Vec<SharedString> = self
+            .settings
+            .borrow()
+            .light(profile.id)
+            .presets
+            .into_iter()
+            .map(|p| p.name.into())
+            .collect();
+        ui.set_light_preset_names(slint::ModelRc::new(slint::VecModel::from(names)));
+        ui.set_light_preset_index(selected);
+    }
+
+    fn refresh_audio_inputs(&self, ui: &AppWindow, probe_os: bool) {
+        let mut names = if probe_os {
+            list_audio_input_names()
+        } else {
+            self.audio_inputs.borrow().clone()
+        };
+        let saved = self.settings.borrow().audio_input_override.clone();
+        if let Some(ref wanted) = saved {
+            if !wanted.is_empty() && !names.iter().any(|n| n == wanted) {
+                names.push(wanted.clone());
+            }
+        }
+        let selected_index = saved
+            .as_deref()
+            .and_then(|wanted| names.iter().position(|n| n == wanted).map(|i| (i + 1) as i32))
+            .unwrap_or(0);
+        *self.audio_inputs.borrow_mut() = names.clone();
+        let mut labels: Vec<SharedString> =
+            vec![tr("Auto (FIFINE)", "Авто (FIFINE)").into()];
+        labels.extend(names.into_iter().map(Into::into));
+        ui.set_audio_input_names(slint::ModelRc::new(slint::VecModel::from(labels)));
+        ui.set_audio_input_index(selected_index);
+        self.level.set_input_override(saved);
+    }
+
+    fn apply_light_settings_to_ui(&self, ui: &AppWindow, profile: &'static Profile, light: &LightSettings) {
+        *self.leds.borrow_mut() = light.led_colors(profile.leds);
+        self.ring.set_vec(vec![slint::Color::default(); profile.leds]);
+        ui.set_light_mode(i32::from(light.light_mode.min(2)));
+        ui.set_per_led(light.per_led);
+        let anim = if profile.is_boom_arm() && light.animation == 3 {
+            0
+        } else {
+            light.animation.min(6)
+        };
+        ui.set_anim_index(i32::from(anim));
+        ui.set_anim_speed(light.anim_speed.clamp(0.2, 3.0));
+        ui.set_second_hue(light.second_hue);
+        ui.set_light_pattern_index(i32::from(light.builtin_pattern.min(profile.patterns.saturating_sub(1))));
+        let [hue, sat, value] = light.custom_color;
+        ui.set_custom_hue(hue);
+        ui.set_custom_sat(sat);
+        ui.set_custom_value(value);
+        self.update_ring(light.mode(profile));
+    }
+
     /// Lays the controls out for a model and loads that model's lighting choices.
     fn show_profile(&self, ui: &AppWindow, profile: &'static Profile) {
         self.profile.set(profile);
@@ -245,20 +376,9 @@ impl App {
         }
 
         let light = self.settings.borrow().light(profile.id);
-        *self.leds.borrow_mut() = light.led_colors(profile.leds);
-        self.ring.set_vec(vec![slint::Color::default(); profile.leds]);
-        ui.set_light_mode(i32::from(light.light_mode.min(2)));
-        ui.set_per_led(light.per_led);
-        ui.set_anim_index(i32::from(if profile.is_boom_arm() && light.animation > 2 { 0 } else { light.animation.min(3) }));
-        ui.set_anim_speed(light.anim_speed.clamp(0.2, 3.0));
-        ui.set_second_hue(light.second_hue);
-        ui.set_light_pattern_index(i32::from(light.builtin_pattern.min(profile.patterns.saturating_sub(1))));
-        let [hue, sat, value] = light.custom_color;
-        ui.set_custom_hue(hue);
-        ui.set_custom_sat(sat);
-        ui.set_custom_value(value);
+        self.apply_light_settings_to_ui(ui, profile, &light);
         self.show_effect_names(ui);
-        self.update_ring(light.mode(profile));
+        self.show_light_presets(ui, -1);
     }
 
     /// Names for the microphone picker; two of the same model get a number.
@@ -355,6 +475,478 @@ impl App {
         }
     }
 
+    fn populate_extended_plan(&self, ui: &AppWindow) {
+        if i18n::is_russian() {
+            ui.set_diag_extended_summary(
+                "Выполняет безопасные проверки (только чтение) для найденных USB/HID-интерфейсов FIFINE."
+                    .into(),
+            );
+            let will: Vec<SharedString> = [
+                "Проверка открытия HID-интерфейсов и кодов ошибок доступа ОС",
+                "Доступные HID-дескрипторы отчётов и длины input/output/feature",
+                "Чтение состояния и версии прошивки B5 только для подтверждённых профилей",
+                "Для неподтверждённых ревизий (например, A9 01A9) — только список, дескрипторы и открытие",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+            let wont: Vec<SharedString> = [
+                "Не меняет настройки микрофона, громкость, эквалайзер и подсветку",
+                "Не переключает режим USB, не делает сброс и не прошивает устройство",
+                "Не открывает запись звука и не захватывает аудио с микрофона",
+                "Не отправляет отчёт сам и не включает серийные номера, имена пользователей или пути",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+            ui.set_diag_extended_will(slint::ModelRc::new(slint::VecModel::from(will)));
+            ui.set_diag_extended_wont(slint::ModelRc::new(slint::VecModel::from(wont)));
+            return;
+        }
+        let plan = extended_probe_plan();
+        ui.set_diag_extended_summary(plan.summary.into());
+        let will: Vec<SharedString> = plan.will_check.into_iter().map(Into::into).collect();
+        let wont: Vec<SharedString> = plan.will_not_do.into_iter().map(Into::into).collect();
+        ui.set_diag_extended_will(slint::ModelRc::new(slint::VecModel::from(will)));
+        ui.set_diag_extended_wont(slint::ModelRc::new(slint::VecModel::from(wont)));
+    }
+
+    fn diag_mode_label(mode: DiagnosticsMode) -> SharedString {
+        match mode {
+            DiagnosticsMode::Standard => tr("Standard", "Обычная").into(),
+            DiagnosticsMode::Extended => tr("Extended", "Расширенная").into(),
+        }
+    }
+
+    fn start_diagnostics(&self, ui: &AppWindow, extended: bool) {
+        let generation = self.diag_generation.get().wrapping_add(1);
+        self.diag_generation.set(generation);
+        ui.set_diag_running(true);
+        ui.set_diag_feedback("".into());
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .writer
+            .send(WriteCommand::RunDiagnostics {
+                extended,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            ui.set_diag_running(false);
+            ui.set_diag_feedback(
+                tr(
+                    "Diagnostics worker is unavailable.",
+                    "Служба диагностики недоступна.",
+                )
+                .into(),
+            );
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("diagnostics-waiter".into())
+            .spawn(move || {
+                let report = reply_rx.recv_timeout(Duration::from_secs(10)).ok();
+                let _ = slint::invoke_from_event_loop(move || {
+                    ON_DIAGNOSTICS_READY.with(|handler| {
+                        if let Some(handler) = handler.borrow().as_ref() {
+                            handler(generation, report);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn apply_diagnostics_report(&self, ui: &AppWindow, generation: u64, report: Option<DiagnosticsReport>) {
+        if generation != self.diag_generation.get() {
+            return;
+        }
+        ui.set_diag_running(false);
+        let Some(report) = report else {
+            ui.set_diag_feedback(
+                tr(
+                    "Timed out while collecting diagnostics.",
+                    "Истекло время сбора диагностики.",
+                )
+                .into(),
+            );
+            return;
+        };
+        ui.set_diag_mode_label(Self::diag_mode_label(report.mode));
+        let os_line = match (&report.system.linux_distro, &report.system.linux_kernel, &report.system.session_type) {
+            (Some(distro), Some(kernel), Some(session)) => format!(
+                "App {} | {} {} | Kernel {} | Session {}",
+                report.system.app_version, distro, report.system.arch, kernel, session
+            ),
+            (Some(distro), _, _) => format!(
+                "App {} | {} {}",
+                report.system.app_version, distro, report.system.arch
+            ),
+            _ => format!(
+                "App {} | {} {}",
+                report.system.app_version, report.system.os_name, report.system.arch
+            ),
+        };
+        ui.set_diag_system_summary(os_line.into());
+
+        let views: Vec<DiagDeviceView> = report
+            .devices
+            .iter()
+            .map(|dev| {
+                let model = dev
+                    .profile()
+                    .map_or("Unknown FIFINE", |profile| profile.name);
+                let title = format!(
+                    "USB Device {} - {} ({:04X}:{:04X})",
+                    dev.temp_index, model, dev.vendor_id, dev.product_id
+                );
+                let severity = match dev.status {
+                    DeviceStatusKind::Connected | DeviceStatusKind::Detected => 0,
+                    DeviceStatusKind::FirmwareLimitation
+                    | DeviceStatusKind::UnknownModel
+                    | DeviceStatusKind::NoHidInterface
+                    | DeviceStatusKind::FilteredOut => 1,
+                    DeviceStatusKind::AccessDenied
+                    | DeviceStatusKind::DeviceBusy
+                    | DeviceStatusKind::OpenError
+                    | DeviceStatusKind::ExchangeError => 2,
+                };
+                DiagDeviceView {
+                    title: title.into(),
+                    status: dev.status.as_english().into(),
+                    severity,
+                    detail: dev.result_summary.clone().into(),
+                    hint: dev.next_step_hint.clone().unwrap_or_default().into(),
+                }
+            })
+            .collect();
+        ui.set_diag_devices(slint::ModelRc::new(slint::VecModel::from(views)));
+
+        let formatted = format_report(&report);
+        *self.last_diag_text.borrow_mut() = formatted.clone();
+        *self.last_diag_report.borrow_mut() = Some(report);
+        ui.set_diag_report_text(formatted.into());
+
+        if ui.get_tech_card_open() {
+            self.populate_technical_card(ui);
+        }
+    }
+
+    /// Populates the strictly-English technical card for the currently connected/detected device.
+    /// Never substitutes `bcdDevice` for firmware version.
+    fn populate_technical_card(&self, ui: &AppWindow) {
+        let active = self.active_device.borrow().clone();
+        let report = self.last_diag_report.borrow();
+
+        if let (Some(active), Some(report)) = (&active, report.as_ref()) {
+            if let Some(diag_dev) = report
+                .devices
+                .iter()
+                .find(|d| d.product_id == active.product_id)
+            {
+                let mut card = technical_card_for_device(diag_dev);
+                // Prefer live firmware version from the active connection if already known.
+                if card.firmware_version == "unknown" {
+                    if let Some([a, b, c]) = active.b5 {
+                        card.firmware_version = format!("B5 {a}.{b}.{c}");
+                    }
+                }
+                ui.set_tech_model(card.model_name.into());
+                ui.set_tech_pid(card.product_id_hex.into());
+                ui.set_tech_bcd(card.usb_release_bcd.into());
+                ui.set_tech_firmware(card.firmware_version.into());
+                ui.set_tech_features(card.available_features.join(", ").into());
+                return;
+            }
+        }
+
+        if let Some(active) = active {
+            let profile = active.profile;
+            let model_name = match profile::match_product_id(active.product_id) {
+                profile::ProfileMatch::Alias(p) => format!("{} (unconfirmed revision)", p.name),
+                _ => profile.name.to_owned(),
+            };
+            let firmware = match active.b5 {
+                Some([a, b, c]) => format!("B5 {a}.{b}.{c}"),
+                None => "unknown".to_owned(),
+            };
+            let mut features = Vec::new();
+            if profile.is_am8() {
+                if active.supported {
+                    features.push("RGB lighting");
+                } else {
+                    features.push("RGB lighting unavailable on this firmware");
+                }
+            } else {
+                if profile.leds > 0 { features.push("RGB lighting"); }
+                if profile.patterns > 0 { features.push("Built-in lighting effects"); }
+                if profile.codes.mute.is_some() { features.push("Mute"); }
+                if profile.codes.input_volume.is_some() { features.push("Input volume"); }
+                if profile.codes.headphone_volume.is_some() { features.push("Headphone volume"); }
+                if profile.codes.monitor_mix.is_some() { features.push("Monitor mix"); }
+                if profile.codes.noise.is_some() { features.push("Noise suppression"); }
+                if profile.codes.voice.is_some() { features.push("Voice effects"); }
+                if profile.codes.pickup.is_some() { features.push("Pickup pattern"); }
+                if profile.has_eq { features.push("Equalizer"); }
+                if profile.has_reset { features.push("Factory reset"); }
+            }
+            if features.is_empty() {
+                features.push("None");
+            }
+            ui.set_tech_model(model_name.into());
+            ui.set_tech_pid(format!("{:04X}", active.product_id).into());
+            ui.set_tech_bcd("unknown".into());
+            ui.set_tech_firmware(firmware.into());
+            ui.set_tech_features(features.join(", ").into());
+        } else {
+            ui.set_tech_model("No device connected".into());
+            ui.set_tech_pid("unknown".into());
+            ui.set_tech_bcd("unknown".into());
+            ui.set_tech_firmware("unknown".into());
+            ui.set_tech_features("None".into());
+        }
+    }
+
+    fn copy_text_to_clipboard(&self, text: String) -> bool {
+        let mut slot = self.clipboard.borrow_mut();
+        if slot.is_none() {
+            *slot = arboard::Clipboard::new().ok();
+        }
+        slot.as_mut()
+            .and_then(|clip| clip.set_text(text).ok())
+            .is_some()
+    }
+
+    fn copy_diagnostics_report(&self, ui: &AppWindow) {
+        let text = self.last_diag_text.borrow().clone();
+        if text.is_empty() {
+            return;
+        }
+        if self.copy_text_to_clipboard(text) {
+            ui.set_diag_feedback(
+                tr("Report copied to clipboard.", "Отчёт скопирован в буфер обмена.").into(),
+            );
+        } else {
+            ui.set_error_message(
+                tr(
+                    "Could not copy diagnostics report to clipboard.",
+                    "Не удалось скопировать отчёт диагностики в буфер обмена.",
+                )
+                .into(),
+            );
+        }
+    }
+
+    fn start_update_check(&self, ui: &AppWindow, manual: bool) {
+        if PREVIEW.load(Ordering::Relaxed) || ui.get_update_checking() || ui.get_update_downloading()
+        {
+            return;
+        }
+        let cached_etag = if manual {
+            None
+        } else {
+            let tag = self.settings.borrow().update_etag.clone();
+            (!tag.is_empty()).then_some(tag)
+        };
+        ui.set_update_checking(true);
+        if manual {
+            ui.set_update_status_text(tr("Checking for updates…", "Проверка обновлений…").into());
+        }
+        let _ = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                if !manual {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                let result = updater::check_for_updates(cached_etag.as_deref());
+                let _ = slint::invoke_from_event_loop(move || {
+                    ON_UPDATE_EVENT.with(|handler| {
+                        if let Some(handler) = handler.borrow().as_ref() {
+                            handler(UpdateUiEvent::CheckDone { manual, result });
+                        }
+                    });
+                });
+            });
+    }
+
+    fn on_update_event(&self, ui: &AppWindow, event: UpdateUiEvent) {
+        match event {
+            UpdateUiEvent::CheckDone { manual, result } => {
+                ui.set_update_checking(false);
+                match result {
+                    Ok(CheckOutcome::UpToDate { etag }) => {
+                        {
+                            let mut settings = self.settings.borrow_mut();
+                            settings.last_update_check = updater::now_epoch_secs();
+                            if let Some(etag) = etag {
+                                settings.update_etag = etag;
+                            }
+                        }
+                        self.save_settings();
+                        *self.pending_update.borrow_mut() = None;
+                        ui.set_update_available(false);
+                        ui.set_update_status_text(
+                            tr("Up to date", "Установлена последняя версия").into(),
+                        );
+                    }
+                    Ok(CheckOutcome::NotModified) => {
+                        self.settings.borrow_mut().last_update_check = updater::now_epoch_secs();
+                        self.save_settings();
+                        if manual && !ui.get_update_available() {
+                            ui.set_update_status_text(
+                                tr("Up to date", "Установлена последняя версия").into(),
+                            );
+                        }
+                    }
+                    Ok(CheckOutcome::Available { info, etag }) => {
+                        let version_str = info.version.to_string();
+                        let skipped = self.settings.borrow().skipped_version == version_str;
+                        {
+                            let mut settings = self.settings.borrow_mut();
+                            settings.last_update_check = updater::now_epoch_secs();
+                            if let Some(etag) = etag {
+                                settings.update_etag = etag;
+                            }
+                        }
+                        self.save_settings();
+                        let can_self_install =
+                            info.install_method.can_self_install() && info.asset.is_some();
+                        ui.set_update_version(version_str.clone().into());
+                        ui.set_update_notes(info.notes.clone().into());
+                        ui.set_update_can_self_install(can_self_install);
+                        ui.set_update_progress(0.0);
+                        ui.set_update_progress_text("".into());
+                        ui.set_update_install_cmd("".into());
+                        ui.set_update_saved_path("".into());
+                        *self.pending_update.borrow_mut() = Some(info);
+                        if manual || !skipped {
+                            ui.set_update_available(true);
+                            ui.set_update_status_text(
+                                format!(
+                                    "{} {version_str}",
+                                    tr("Available:", "Доступна:")
+                                )
+                                .into(),
+                            );
+                            if manual {
+                                ui.set_update_dialog_open(true);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            ui.set_update_status_text(
+                                tr("Check failed", "Не удалось проверить").into(),
+                            );
+                            ui.set_error_message(err.into());
+                        }
+                    }
+                }
+            }
+            UpdateUiEvent::Progress(progress) => {
+                let ratio = progress
+                    .total_bytes
+                    .filter(|&total| total > 0)
+                    .map_or(0.0, |total| (progress.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0));
+                ui.set_update_progress(ratio);
+                let text = match progress.stage {
+                    UpdateStage::DownloadingChecksum => {
+                        tr("Downloading SHA-256 checksums…", "Загрузка контрольных сумм SHA-256…").to_owned()
+                    }
+                    UpdateStage::DownloadingPackage => {
+                        let mb = progress.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        match progress.total_bytes {
+                            Some(total) if total > 0 => {
+                                let total_mb = total as f64 / (1024.0 * 1024.0);
+                                format!(
+                                    "{} {mb:.1} / {total_mb:.1} MB",
+                                    tr("Downloading update…", "Загрузка обновления…")
+                                )
+                            }
+                            _ => format!(
+                                "{} {mb:.1} MB",
+                                tr("Downloading update…", "Загрузка обновления…")
+                            ),
+                        }
+                    }
+                    UpdateStage::Verifying => {
+                        tr("Verifying SHA-256 checksum…", "Проверка контрольной суммы SHA-256…").to_owned()
+                    }
+                    UpdateStage::Installing => {
+                        tr("Installing update…", "Установка обновления…").to_owned()
+                    }
+                };
+                ui.set_update_progress_text(text.into());
+            }
+            UpdateUiEvent::InstallDone(result) => {
+                ui.set_update_downloading(false);
+                match result {
+                    Ok(InstallOutcome::LaunchedInstaller) => {
+                        ui.set_update_progress(1.0);
+                        ui.set_update_progress_text(
+                            tr("Restarting FIFINE Lite…", "Перезапуск FIFINE Lite…").into(),
+                        );
+                        let _ = slint::quit_event_loop();
+                    }
+                    Ok(InstallOutcome::ReplacedAndRestarted { udev_hint }) => {
+                        if udev_hint {
+                            self.settings.borrow_mut().udev_update_notice = true;
+                            self.save_settings();
+                        }
+                        ui.set_update_progress(1.0);
+                        ui.set_update_progress_text(
+                            tr("Restarting FIFINE Lite…", "Перезапуск FIFINE Lite…").into(),
+                        );
+                        let _ = slint::quit_event_loop();
+                    }
+                    Ok(InstallOutcome::DownloadedPackage {
+                        saved_path,
+                        install_command,
+                    }) => {
+                        ui.set_update_progress(1.0);
+                        ui.set_update_saved_path(saved_path.to_string_lossy().into_owned().into());
+                        ui.set_update_install_cmd(install_command.unwrap_or_default().into());
+                        ui.set_update_progress_text(
+                            tr(
+                                "Package downloaded and verified with SHA-256.",
+                                "Пакет скачан и проверен по SHA-256.",
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(err) => {
+                        ui.set_update_progress(0.0);
+                        ui.set_update_progress_text("".into());
+                        ui.set_error_message(err.into());
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_diagnostics_report(&self, ui: &AppWindow) {
+        let text = self.last_diag_text.borrow().clone();
+        if text.is_empty() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(tr("Diagnostics report", "Отчёт диагностики"), &["txt"])
+            .set_file_name("fifine-lite-diagnostics.txt")
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(path, text) {
+            Ok(()) => ui.set_diag_feedback(tr("Report saved.", "Отчёт сохранён.").into()),
+            Err(_) => ui.set_error_message(
+                tr(
+                    "Could not save diagnostics report.",
+                    "Не удалось сохранить отчёт диагностики.",
+                )
+                .into(),
+            ),
+        }
+    }
+
     fn on_device_event(&self, event: DeviceEvent) {
         let Some(ui) = self.ui.upgrade() else { return };
         if self.frozen.get() {
@@ -373,9 +965,17 @@ impl App {
                 self.show_devices(&ui);
             }
             DeviceEvent::Connected(device) | DeviceEvent::Unsupported(device) => {
+                *self.active_device.borrow_mut() = Some(device.clone());
                 ui.set_device_ready(false);
                 ui.set_eq_ready(false);
-                self.editor.lock().unwrap().forget_device();
+                {
+                    let mut editor = self.editor.lock().unwrap();
+                    editor.forget_device();
+                    if device.supported && device.profile.has_eq {
+                        let channel = editor.channel;
+                        editor.begin_waiting(channel, Instant::now());
+                    }
+                }
                 self.show_profile(&ui, device.profile);
                 if let Some([a, b, c]) = device.b5 {
                     ui.set_firmware(format!("B5 {a}.{b}.{c}").into());
@@ -394,6 +994,7 @@ impl App {
             }
             DeviceEvent::State(state) => self.on_state(&ui, state),
             DeviceEvent::Disconnected(problem) => {
+                *self.active_device.borrow_mut() = None;
                 ui.set_firmware("".into());
                 ui.set_device_ready(false);
                 ui.set_eq_ready(false);
@@ -411,6 +1012,14 @@ impl App {
         i18n::set_russian(russian);
         let _ = slint::select_bundled_translation(if russian { "ru" } else { "en" });
         self.show_effect_names(ui);
+        self.refresh_audio_inputs(ui, false);
+        self.populate_extended_plan(ui);
+        let diag_mode = self
+            .last_diag_report
+            .borrow()
+            .as_ref()
+            .map_or(DiagnosticsMode::Standard, |report| report.mode);
+        ui.set_diag_mode_label(Self::diag_mode_label(diag_mode));
         eq_ui::refresh(ui, &self.editor.lock().unwrap());
         self.refresh_device_status(ui);
         if let Some(tray) = &*self.tray.borrow() {
@@ -420,6 +1029,14 @@ impl App {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Clean up any leftover `.old` executable from a previous Windows portable self-update.
+    updater::cleanup_old_executable();
+    // Forward one-shot CLI control flags (--toggle-mute, --mute, --unmute, --light-toggle)
+    // to the running instance and exit immediately without opening a second window.
+    if let Some(cli_cmd) = single_instance::InstanceCommand::from_args(std::env::args()) {
+        let _ = single_instance::Instance::send_to_running(cli_cmd);
+        return Ok(());
+    }
     // A second launch (for example from the Start menu while autostarted) just shows the first copy.
     let Some(instance) = single_instance::Instance::acquire() else {
         return Ok(());
@@ -462,7 +1079,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ui.set_ring_colors(slint::ModelRc::from(app.ring.clone()));
     app.show_profile(&ui, app.profile.get());
+    app.populate_extended_plan(&ui);
     wire_settings(&ui, &app);
+    wire_diagnostics(&ui, &app);
+    wire_updates(&ui, &app);
     eq_ui::wire(&ui, app.editor.clone(), writer);
     wire_lighting(&ui, &app);
     let _window_timers = wire_window_lifecycle(&ui, &app, instance);
@@ -479,6 +1099,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ON_DEVICE_EVENT.with(|handler| {
         *handler.borrow_mut() = Some(Box::new(move |event| event_app.on_device_event(event)));
     });
+    let diag_app = app.clone();
+    ON_DIAGNOSTICS_READY.with(|handler| {
+        *handler.borrow_mut() = Some(Box::new(move |generation, report| {
+            if let Some(ui) = diag_app.ui.upgrade() {
+                diag_app.apply_diagnostics_report(&ui, generation, report);
+            }
+        }));
+    });
+    let update_app = app.clone();
+    ON_UPDATE_EVENT.with(|handler| {
+        *handler.borrow_mut() = Some(Box::new(move |event| {
+            if let Some(ui) = update_app.ui.upgrade() {
+                update_app.on_update_event(&ui, event);
+            }
+        }));
+    });
+    if !preview {
+        let (auto_check, last_check) = {
+            let s = app.settings.borrow();
+            (s.auto_check_updates, s.last_update_check)
+        };
+        if auto_check && updater::should_auto_check(last_check, updater::now_epoch_secs()) {
+            app.start_update_check(&ui, false);
+        }
+    }
 
     if !start_in_tray || !app.tray_available() {
         ui.show()?;
@@ -551,13 +1196,191 @@ fn wire_settings(ui: &AppWindow, app: &Rc<App>) {
         let Some(ui) = state.ui.upgrade() else { return };
         state.send(WriteCommand::Light(None));
         state.send(WriteCommand::Reset);
-        // The microphone is back on its own lighting and EQ: read both again.
+        // The microphone is back on its own factory lighting and EQ: do NOT re-send the old
+        // saved built-in effect; let the next state report synchronize the factory pattern.
         ui.set_light_mode(0);
+        state.suppress_pattern_restore.set(true);
         ui.invoke_light_config_changed();
         let mut editor = state.editor.lock().unwrap();
         editor.forget_device();
+        if state.profile.get().has_eq {
+            let channel = editor.channel;
+            editor.begin_waiting(channel, Instant::now());
+        }
         eq_ui::refresh(&ui, &editor);
     });
+}
+
+/// Built-in English-only Diagnostics screen and connected device technical card.
+fn wire_diagnostics(ui: &AppWindow, app: &Rc<App>) {
+    let state = app.clone();
+    ui.on_diag_open(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        state.populate_extended_plan(&ui);
+        ui.set_page(4);
+        state.start_diagnostics(&ui, false);
+    });
+
+    let state = app.clone();
+    ui.on_diag_rescan(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        let _ = state.writer.send(WriteCommand::Rescan);
+        state.start_diagnostics(&ui, false);
+    });
+
+    let state = app.clone();
+    let retry_refresh_timer = slint::Timer::default();
+    ui.on_diag_retry(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        let _ = state.writer.send(WriteCommand::RetryConnection);
+        if ui.get_page() == 4 {
+            ui.set_diag_running(true);
+            ui.set_diag_feedback(
+                tr("Retrying connection…", "Повторная попытка подключения…").into(),
+            );
+            let delayed = state.clone();
+            retry_refresh_timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(450),
+                move || {
+                    if let Some(ui) = delayed.ui.upgrade() {
+                        delayed.start_diagnostics(&ui, false);
+                    }
+                },
+            );
+        }
+    });
+
+    let state = app.clone();
+    ui.on_diag_run_extended(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        state.start_diagnostics(&ui, true);
+    });
+
+    let state = app.clone();
+    ui.on_diag_copy(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        state.copy_diagnostics_report(&ui);
+    });
+
+    let state = app.clone();
+    ui.on_diag_save(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        state.save_diagnostics_report(&ui);
+    });
+
+    let state = app.clone();
+    ui.on_tech_card_requested(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        state.populate_technical_card(&ui);
+        ui.set_tech_card_open(true);
+        // Passively refresh diagnostics so bcdDevice populates without probing the microphone.
+        if state.last_diag_report.borrow().is_none() {
+            state.start_diagnostics(&ui, false);
+        }
+    });
+}
+
+/// Built-in GitHub Releases updater controls.
+fn wire_updates(ui: &AppWindow, app: &Rc<App>) {
+    ui.set_auto_check_updates(app.settings.borrow().auto_check_updates);
+
+    let state = app.clone();
+    ui.on_auto_updates_toggled(move |enabled| {
+        state.settings.borrow_mut().auto_check_updates = enabled;
+        state.save_settings();
+    });
+
+    let state = app.clone();
+    ui.on_check_updates_requested(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        state.start_update_check(&ui, true);
+    });
+
+    let state = app.clone();
+    ui.on_update_skip_requested(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        if let Some(info) = state.pending_update.borrow().as_ref() {
+            state.settings.borrow_mut().skipped_version = info.version.to_string();
+            state.save_settings();
+        }
+        ui.set_update_available(false);
+    });
+
+    let state = app.clone();
+    ui.on_update_open_release_page(move || {
+        let url = state
+            .pending_update
+            .borrow()
+            .as_ref()
+            .map(|info| info.release_url.clone())
+            .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
+        open_url_in_browser(&url);
+    });
+
+    let state = app.clone();
+    ui.on_update_copy_command(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        let cmd = ui.get_update_install_cmd().to_string();
+        if !cmd.is_empty() && state.copy_text_to_clipboard(cmd) {
+            ui.set_update_progress_text(tr("Command copied.", "Команда скопирована.").into());
+        }
+    });
+
+    let state = app.clone();
+    ui.on_update_install_requested(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        if ui.get_update_downloading() {
+            return;
+        }
+        let Some(info) = state.pending_update.borrow().clone() else {
+            return;
+        };
+        if info.asset.is_none() || info.checksum_asset.is_none() {
+            open_url_in_browser(&info.release_url);
+            return;
+        }
+        ui.set_update_downloading(true);
+        ui.set_update_progress(0.0);
+        ui.set_update_install_cmd("".into());
+        ui.set_update_saved_path("".into());
+        let _ = std::thread::Builder::new()
+            .name("update-download".into())
+            .spawn(move || {
+                let result = updater::download_and_install(&info, |progress| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        ON_UPDATE_EVENT.with(|handler| {
+                            if let Some(handler) = handler.borrow().as_ref() {
+                                handler(UpdateUiEvent::Progress(progress));
+                            }
+                        });
+                    });
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    ON_UPDATE_EVENT.with(|handler| {
+                        if let Some(handler) = handler.borrow().as_ref() {
+                            handler(UpdateUiEvent::InstallDone(result));
+                        }
+                    });
+                });
+            });
+    });
+}
+
+fn open_url_in_browser(url: &str) {
+    if !updater::is_allowed_download_url(url) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 /// Close-button behaviour, tray icon, autostart, language, the level meter tick and the
@@ -576,11 +1399,37 @@ fn wire_window_lifecycle(
         ui.set_close_action(settings.close_action.index());
         ui.set_sidebar_collapsed(settings.sidebar_collapsed);
         ui.set_language_index(settings.language.index());
+        ui.set_udev_update_notice(settings.udev_update_notice);
     }
+    app.refresh_audio_inputs(ui, true);
     if !PREVIEW.load(Ordering::Relaxed) {
         app_settings::migrate_autostart();
     }
     ui.set_autostart(app_settings::autostart_enabled());
+
+    let state = app.clone();
+    ui.on_udev_notice_dismissed(move || {
+        state.settings.borrow_mut().udev_update_notice = false;
+        state.save_settings();
+    });
+
+    let state = app.clone();
+    ui.on_audio_input_changed(move |index| {
+        let chosen = if index <= 0 {
+            None
+        } else {
+            state.audio_inputs.borrow().get((index - 1) as usize).cloned()
+        };
+        state.settings.borrow_mut().audio_input_override = chosen.clone();
+        state.save_settings();
+        state.level.set_input_override(chosen);
+    });
+
+    let state = app.clone();
+    ui.on_audio_inputs_refresh(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        state.refresh_audio_inputs(&ui, true);
+    });
 
     let state = app.clone();
     ui.on_sidebar_toggled(move |collapsed| {
@@ -659,16 +1508,47 @@ fn wire_window_lifecycle(
         });
     }
 
-    // Restore the window on a second launch or when its tray host disappears.
+    // Restore the window on a second launch, handle CLI commands, or recover if the tray disappears.
     let state = app.clone();
     let show_timer = slint::Timer::default();
-    show_timer.start(slint::TimerMode::Repeated, Duration::from_millis(400), move || {
+    show_timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
         let Some(ui) = state.ui.upgrade() else { return };
         let available = state.tray_available();
         let lost_tray = ui.get_tray_available() && !available;
         ui.set_tray_available(available);
-        if instance.show_requested() || (lost_tray && !ui.window().is_visible()) {
+        if lost_tray && !ui.window().is_visible() {
             tray::show_window(&ui);
+        }
+        for cmd in instance.poll_commands() {
+            match cmd {
+                single_instance::InstanceCommand::Show => tray::show_window(&ui),
+                single_instance::InstanceCommand::ToggleMute => {
+                    if ui.get_device_ready() && ui.get_has_mute() {
+                        let next = !ui.get_mic_muted();
+                        ui.set_mic_muted(next);
+                        ui.invoke_setting_changed("mic-mute".into(), i32::from(next));
+                    }
+                }
+                single_instance::InstanceCommand::Mute => {
+                    if ui.get_device_ready() && ui.get_has_mute() && !ui.get_mic_muted() {
+                        ui.set_mic_muted(true);
+                        ui.invoke_setting_changed("mic-mute".into(), 1);
+                    }
+                }
+                single_instance::InstanceCommand::Unmute => {
+                    if ui.get_device_ready() && ui.get_has_mute() && ui.get_mic_muted() {
+                        ui.set_mic_muted(false);
+                        ui.invoke_setting_changed("mic-mute".into(), 0);
+                    }
+                }
+                single_instance::InstanceCommand::ToggleLight => {
+                    if ui.get_device_ready() && ui.get_has_light_switch() {
+                        let next = !ui.get_light_on();
+                        ui.set_light_on(next);
+                        ui.invoke_setting_changed("light-switch".into(), i32::from(next));
+                    }
+                }
+            }
         }
     });
     (show_timer, wire_tick(app))
@@ -698,6 +1578,21 @@ fn wire_tick(app: &Rc<App>) -> slint::Timer {
             ui.set_mic_level_db(db);
             ui.set_mic_level(((db + 60.0) / 60.0).clamp(0.0, 1.0));
         }
+        if ui.get_page() == 1 && ui.get_device_ready() && state.profile.get().has_eq {
+            let timed_out = {
+                let mut editor = state.editor.lock().unwrap();
+                editor.take_timeout_notification(Instant::now())
+            };
+            if timed_out {
+                ui.set_error_message(
+                    tr(
+                        "Timed out waiting for this EQ channel. Click the channel tab again to retry reading.",
+                        "Истекло время ожидания канала эквалайзера. Нажмите на вкладку канала ещё раз, чтобы повторить чтение.",
+                    )
+                    .into(),
+                );
+            }
+        }
     });
     timer
 }
@@ -724,6 +1619,12 @@ fn apply_preview(ui: &AppWindow, app: &Rc<App>) {
             ui.set_page(2);
             ui.set_light_mode(2);
             ui.set_anim_index(2);
+        }
+        "diagnostics" => {
+            ui.set_page(4);
+            let report = diagnostics::collect_standard();
+            let generation = app.diag_generation.get();
+            app.apply_diagnostics_report(ui, generation, Some(report));
         }
         other => {
             if let Some(page) = other.strip_prefix("page:").and_then(|n| n.parse().ok()) {
@@ -786,6 +1687,7 @@ fn wire_lighting(ui: &AppWindow, app: &Rc<App>) {
         state.update_ring(mode);
 
         let was = previous_mode.replace(ui.get_light_mode());
+        let suppress_pattern = state.suppress_pattern_restore.replace(false);
         if profile.is_boom_arm() {
             let _ = state.writer.send(WriteCommand::BoomArmLight(mode));
             return;
@@ -794,7 +1696,7 @@ fn wire_lighting(ui: &AppWindow, app: &Rc<App>) {
         match mode {
             None => {
                 state.send(WriteCommand::Light(None));
-                if was != 0 && usable && profile.patterns > 0 {
+                if !suppress_pattern && was != 0 && usable && profile.patterns > 0 {
                     // Hand the ring back to the selected built-in effect.
                     ui.invoke_setting_changed("light-pattern".into(), ui.get_light_pattern_index() + 1);
                 }
@@ -823,6 +1725,63 @@ fn wire_lighting(ui: &AppWindow, app: &Rc<App>) {
         state.leds.borrow_mut().fill(hsv);
         ui.invoke_light_config_changed();
     });
+
+    let state = app.clone();
+    ui.on_light_preset_selected(move |index| {
+        let Some(ui) = state.ui.upgrade() else { return };
+        let Ok(index) = usize::try_from(index) else { return };
+        let profile = state.profile.get();
+        let applied = {
+            let mut settings = state.settings.borrow_mut();
+            let light = settings.light_mut(profile.id);
+            if light.apply_preset(index) {
+                Some(light.clone())
+            } else {
+                None
+            }
+        };
+        let Some(light) = applied else { return };
+        state.apply_light_settings_to_ui(&ui, profile, &light);
+        state.save_settings();
+        ui.invoke_light_config_changed();
+        if light.light_mode == 0 && profile.patterns > 0 && ui.get_device_ready() && ui.get_light_on() {
+            ui.invoke_setting_changed("light-pattern".into(), ui.get_light_pattern_index() + 1);
+        }
+    });
+
+    let state = app.clone();
+    ui.on_light_preset_saved(move |name| {
+        let Some(ui) = state.ui.upgrade() else { return };
+        let profile = state.profile.get();
+        let saved_idx = {
+            let mut settings = state.settings.borrow_mut();
+            let light = settings.light_mut(profile.id);
+            state.read_lighting(&ui, light);
+            light.builtin_pattern = ui.get_light_pattern_index().max(0) as u8;
+            light.save_preset(name.as_str())
+        };
+        if let Some(idx) = saved_idx {
+            state.save_settings();
+            ui.set_light_preset_draft("".into());
+            state.show_light_presets(&ui, idx as i32);
+        }
+    });
+
+    let state = app.clone();
+    ui.on_light_preset_deleted(move |index| {
+        let Some(ui) = state.ui.upgrade() else { return };
+        let Ok(index) = usize::try_from(index) else { return };
+        let profile = state.profile.get();
+        let deleted = state
+            .settings
+            .borrow_mut()
+            .light_mut(profile.id)
+            .delete_preset(index);
+        if deleted {
+            state.save_settings();
+            state.show_light_presets(&ui, -1);
+        }
+    });
 }
 
 /// True when the foreground window belongs to this process.
@@ -847,57 +1806,223 @@ fn app_in_foreground(ui: &AppWindow) -> bool {
 }
 
 #[cfg(test)]
-#[test]
-fn unsupported_am8_status_clears_on_unplug_and_supported_connection() {
-    use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer};
+mod ui_tests {
+    use super::*;
+    use std::sync::{MutexGuard, OnceLock};
 
-    struct TestPlatform;
-    impl Platform for TestPlatform {
-        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-            Ok(software_renderer::MinimalSoftwareWindow::new(software_renderer::RepaintBufferType::NewBuffer))
+    fn lock_ui_test() -> MutexGuard<'static, ()> {
+        static UI_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let guard = UI_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer};
+        struct TestPlatform;
+        impl Platform for TestPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(software_renderer::MinimalSoftwareWindow::new(
+                    software_renderer::RepaintBufferType::NewBuffer,
+                ))
+            }
         }
+        let _ = slint::platform::set_platform(Box::new(TestPlatform));
+        guard
     }
 
-    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
-    let ui = AppWindow::new().unwrap();
-    let (writer, _) = mpsc::channel();
-    let settings = AppSettings { last_model: "am8pro".into(), language: Language::English, ..Default::default() };
-    let app = App::new(&ui, writer, settings, LevelMonitor::spawn()).unwrap();
-    let am8 = DeviceInfo { key: "am8".into(), profile: profile::by_id("am8").unwrap(), supported: false, b5: Some([0, 7, 3]) };
-    let pro = DeviceInfo { key: "am8pro".into(), profile: &PROFILES[0], supported: true, b5: None };
+    #[test]
+    fn unsupported_am8_status_clears_on_unplug_and_supported_connection() {
+        let _guard = lock_ui_test();
+        let ui = AppWindow::new().unwrap();
+        let (writer, _) = mpsc::channel();
+        let settings = AppSettings { last_model: "am8pro".into(), language: Language::English, ..Default::default() };
+        let app = App::new(&ui, writer, settings, LevelMonitor::spawn()).unwrap();
+        let am8 = DeviceInfo {
+            key: "am8".into(),
+            product_id: 0xa010,
+            profile: profile::by_id("am8").unwrap(),
+            supported: false,
+            b5: Some([0, 7, 3]),
+            b5_outcome: B5ProbeOutcome::UnsupportedVersion {
+                version: [0, 7, 3],
+                build: [0; 6],
+            },
+        };
+        let pro = DeviceInfo {
+            key: "am8pro".into(),
+            product_id: 0x01a8,
+            profile: &PROFILES[0],
+            supported: true,
+            b5: None,
+            b5_outcome: B5ProbeOutcome::NotTested,
+        };
 
-    app.apply_language(&ui);
-    assert!(!ui.get_device_unsupported());
-    app.on_device_event(DeviceEvent::Unsupported(am8.clone()));
-    assert!(ui.get_device_unsupported());
-    assert!(!ui.get_device_ready());
-    assert!(!ui.get_has_mute());
-    assert!(ui.get_device_status().contains("B5 0.7.3"));
-    app.settings.borrow_mut().language = Language::Russian;
-    app.apply_language(&ui);
-    assert!(ui.get_device_status().contains("B5 0.7.3"));
+        app.apply_language(&ui);
+        assert!(!ui.get_device_unsupported());
+        app.on_device_event(DeviceEvent::Unsupported(am8.clone()));
+        assert!(ui.get_device_unsupported());
+        assert!(!ui.get_device_ready());
+        assert!(!ui.get_has_mute());
+        assert!(ui.get_device_status().contains("B5 0.7.3"));
+        app.settings.borrow_mut().language = Language::Russian;
+        app.apply_language(&ui);
+        assert!(ui.get_device_status().contains("B5 0.7.3"));
 
-    app.on_device_event(DeviceEvent::Disconnected(Problem::NotFound));
-    assert!(!ui.get_device_unsupported());
-    assert!(!ui.get_device_ready());
-    assert!(!ui.get_device_status().contains("B5 0.7.3"));
+        app.on_device_event(DeviceEvent::Disconnected(Problem::Am8ProbeFailed(
+            B5ProbeOutcome::Timeout,
+        )));
+        assert!(!ui.get_device_unsupported());
+        assert!(ui.get_device_status().contains("B5"));
 
-    let mut newer = am8.clone();
-    newer.b5 = Some([0, 7, 4]);
-    newer.supported = true;
-    app.on_device_event(DeviceEvent::Connected(newer));
-    app.on_device_event(DeviceEvent::State(DeviceState::default()));
-    assert_eq!(ui.get_firmware(), "B5 0.7.4");
-    assert_eq!(ui.get_page(), 2);
-    assert!(ui.get_device_ready() && ui.get_light_on());
-    assert!(!ui.get_has_mute() && !ui.get_has_reset() && !ui.get_has_eq());
-    app.on_device_event(DeviceEvent::Unsupported(am8));
-    app.on_device_event(DeviceEvent::Connected(pro));
-    assert!(!ui.get_device_unsupported());
-    assert!(!ui.get_device_status().contains("B5 0.7.3"));
-    assert!(!ui.get_device_ready());
-    app.on_device_event(DeviceEvent::State(DeviceState { mic_mute: Some(true), ..Default::default() }));
-    assert!(ui.get_device_ready());
-    assert!(ui.get_has_mute());
-    assert!(ui.get_mic_muted());
+        app.on_device_event(DeviceEvent::Disconnected(Problem::NotFound));
+        assert!(!ui.get_device_unsupported());
+        assert!(!ui.get_device_ready());
+        assert!(!ui.get_device_status().contains("B5 0.7.3"));
+
+        let mut newer = am8.clone();
+        newer.b5 = Some([0, 7, 4]);
+        newer.supported = true;
+        app.on_device_event(DeviceEvent::Connected(newer));
+        app.on_device_event(DeviceEvent::State(DeviceState::default()));
+        assert_eq!(ui.get_firmware(), "B5 0.7.4");
+        assert_eq!(ui.get_page(), 2);
+        assert!(ui.get_device_ready() && ui.get_light_on());
+        assert!(!ui.get_has_mute() && !ui.get_has_reset() && !ui.get_has_eq());
+        app.on_device_event(DeviceEvent::Unsupported(am8));
+        app.on_device_event(DeviceEvent::Connected(pro));
+        assert!(!ui.get_device_unsupported());
+        assert!(!ui.get_device_status().contains("B5 0.7.3"));
+        assert!(!ui.get_device_ready());
+        app.on_device_event(DeviceEvent::State(DeviceState { mic_mute: Some(true), ..Default::default() }));
+        assert!(ui.get_device_ready());
+        assert!(ui.get_has_mute());
+        assert!(ui.get_mic_muted());
+    }
+
+    #[test]
+    fn reset_from_custom_lighting_does_not_resend_old_builtin_effect() {
+        let _guard = lock_ui_test();
+        app_settings::READ_ONLY.store(true, Ordering::Relaxed);
+        let ui = AppWindow::new().unwrap();
+        let (writer, receiver) = mpsc::channel();
+        let mut settings = AppSettings {
+            last_model: "am8pro".into(),
+            language: Language::English,
+            ..Default::default()
+        };
+        settings.light_mut("am8pro").light_mode = 1;
+        settings.light_mut("am8pro").builtin_pattern = 5;
+        let app = Rc::new(App::new(&ui, writer, settings, LevelMonitor::spawn()).unwrap());
+        app.show_profile(&ui, &PROFILES[0]);
+        ui.set_device_ready(true);
+        ui.set_light_on(true);
+        ui.set_light_mode(1);
+        ui.set_light_pattern_index(5);
+        wire_settings(&ui, &app);
+        wire_lighting(&ui, &app);
+
+        ui.invoke_reset_confirmed();
+
+        let sent: Vec<WriteCommand> = receiver.try_iter().collect();
+        assert!(sent.iter().any(|cmd| matches!(cmd, WriteCommand::Reset)));
+        assert!(
+            !sent
+                .iter()
+                .any(|cmd| matches!(cmd, WriteCommand::Setting(Setting::LightPattern, _))),
+            "factory reset must not re-send the previously saved built-in lighting pattern"
+        );
+        assert_eq!(ui.get_light_mode(), 0);
+    }
+
+    #[test]
+    fn diagnostics_ui_and_technical_card_stay_english_even_in_russian_locale() {
+        let _guard = lock_ui_test();
+        app_settings::READ_ONLY.store(true, Ordering::Relaxed);
+        let ui = AppWindow::new().unwrap();
+        let (writer, receiver) = mpsc::channel();
+        let settings = AppSettings {
+            last_model: "am8".into(),
+            language: Language::Russian,
+            ..Default::default()
+        };
+        let app = Rc::new(App::new(&ui, writer, settings, LevelMonitor::spawn()).unwrap());
+        app.apply_language(&ui);
+        wire_diagnostics(&ui, &app);
+
+        // Open Diagnostics without any connected device.
+        ui.invoke_diag_open();
+        assert_eq!(ui.get_page(), 4);
+        assert!(ui.get_diag_running());
+        let cmds: Vec<WriteCommand> = receiver.try_iter().collect();
+        assert!(cmds.iter().any(|c| matches!(c, WriteCommand::RunDiagnostics { extended: false, .. })));
+
+        // Deliver a passive diagnostics report: UI mode label is localized while report text stays English ASCII.
+        let report = diagnostics::collect_standard();
+        let generation = app.diag_generation.get();
+        app.apply_diagnostics_report(&ui, generation, Some(report));
+        assert!(!ui.get_diag_running());
+        assert_eq!(ui.get_diag_mode_label(), "Обычная");
+        assert!(ui.get_diag_report_text().as_str().is_ascii());
+        assert!(ui.get_diag_system_summary().as_str().is_ascii());
+
+        // Connected AM8 B5 0.7.3 technical card must stay English and never copy bcdDevice into firmware.
+        let am8 = DeviceInfo {
+            key: "am8".into(),
+            product_id: 0xa010,
+            profile: profile::by_id("am8").unwrap(),
+            supported: false,
+            b5: Some([0, 7, 3]),
+            b5_outcome: B5ProbeOutcome::UnsupportedVersion {
+                version: [0, 7, 3],
+                build: [0; 6],
+            },
+        };
+        app.on_device_event(DeviceEvent::Unsupported(am8));
+        ui.invoke_tech_card_requested();
+        assert!(ui.get_tech_card_open());
+        assert_eq!(ui.get_tech_pid(), "A010");
+        assert_eq!(ui.get_tech_firmware(), "B5 0.7.3");
+        assert!(ui.get_tech_model().as_str().is_ascii());
+        assert!(ui.get_tech_features().as_str().is_ascii());
+    }
+
+    #[test]
+    fn update_event_populates_ui_and_skip_version_clears_badge() {
+        let _guard = lock_ui_test();
+        app_settings::READ_ONLY.store(true, Ordering::Relaxed);
+        let ui = AppWindow::new().unwrap();
+        let (writer, _) = mpsc::channel();
+        let settings = AppSettings {
+            language: Language::English,
+            ..Default::default()
+        };
+        let app = Rc::new(App::new(&ui, writer, settings, LevelMonitor::spawn()).unwrap());
+        app.apply_language(&ui);
+        wire_updates(&ui, &app);
+
+        let info = UpdateInfo {
+            version: updater::SemVer { major: 0, minor: 3, patch: 7 },
+            tag: "v0.3.7".to_owned(),
+            release_url: RELEASES_PAGE_URL.to_owned(),
+            notes: "New features".to_owned(),
+            install_method: updater::InstallMethod::LinuxArch,
+            asset: Some(updater::UpdateAsset {
+                name: "fifine-lite-0.3.7-1-x86_64.pkg.tar.zst".to_owned(),
+                download_url: "https://github.com/Holorigg/fifine-lite/releases/download/v0.3.7/fifine-lite-0.3.7-1-x86_64.pkg.tar.zst".to_owned(),
+                size: 1000,
+            }),
+            checksum_asset: None,
+        };
+        app.on_update_event(
+            &ui,
+            UpdateUiEvent::CheckDone {
+                manual: false,
+                result: Ok(CheckOutcome::Available { info, etag: Some("\"e1\"".into()) }),
+            },
+        );
+        assert!(ui.get_update_available());
+        assert_eq!(ui.get_update_version(), "0.3.7");
+        assert!(!ui.get_update_can_self_install());
+        assert!(!ui.get_update_dialog_open());
+
+        ui.invoke_update_skip_requested();
+        assert!(!ui.get_update_available());
+        assert_eq!(app.settings.borrow().skipped_version, "0.3.7");
+    }
 }

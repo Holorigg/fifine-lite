@@ -1,10 +1,11 @@
 //! Per-user settings and autostart.
 use fifine_lite::light::{LightMode, hsv_to_rgb};
-use fifine_lite::profile::{MAX_LEDS, Profile};
+use fifine_lite::profile::{MAX_LEDS, PROFILES, Profile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// While set, `save` does nothing (screenshot previews must not touch real settings).
 pub static READ_ONLY: AtomicBool = AtomicBool::new(false);
@@ -71,6 +72,30 @@ impl Language {
     }
 }
 
+/// A user-saved lighting preset for one model (e.g. "Stream", "Night").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LightPreset {
+    pub name: String,
+    #[serde(default)]
+    pub light_mode: u8,
+    #[serde(default = "default_custom_color")]
+    pub custom_color: [f32; 3],
+    #[serde(default)]
+    pub per_led: bool,
+    #[serde(default)]
+    pub leds: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub animation: u8,
+    #[serde(default = "default_speed")]
+    pub anim_speed: f32,
+    #[serde(default = "default_second_hue")]
+    pub second_hue: f32,
+    #[serde(default)]
+    pub builtin_pattern: u8,
+}
+
+pub const MAX_LIGHT_PRESETS: usize = 12;
+
 /// Lighting choices; every model keeps its own.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LightSettings {
@@ -86,12 +111,12 @@ pub struct LightSettings {
     /// Per-LED colours (HSV), used when `per_led` is on.
     #[serde(default)]
     pub leds: Vec<[f32; 3]>,
-    /// 0 breath, 1 rainbow, 2 gradient, 3 voice.
+    /// 0 breath, 1 rainbow, 2 gradient, 3 voice, 4 comet, 5 wave, 6 sparkle.
     #[serde(default)]
     pub animation: u8,
     #[serde(default = "default_speed")]
     pub anim_speed: f32,
-    /// Second colour of the gradient animation (hue).
+    /// Second colour of gradient/wave animations (hue).
     #[serde(default = "default_second_hue")]
     pub second_hue: f32,
     /// Built-in effect (counted from 0) to return to when custom lighting is turned off.
@@ -100,6 +125,9 @@ pub struct LightSettings {
     /// User labels for the built-in effects; empty means "Effect N".
     #[serde(default)]
     pub effect_names: Vec<String>,
+    /// Saved user lighting presets for this model.
+    #[serde(default)]
+    pub presets: Vec<LightPreset>,
 }
 
 fn default_custom_color() -> [f32; 3] {
@@ -129,6 +157,8 @@ impl LightSettings {
     pub fn mode(&self, profile: &Profile) -> Option<LightMode> {
         let color = hsv_to_rgb(self.custom_color);
         let speed = self.anim_speed.clamp(0.2, 3.0);
+        let brightness = self.custom_color[2].clamp(0.05, 1.0);
+        let second = hsv_to_rgb([self.second_hue, 0.85, brightness]);
         match self.light_mode {
             1 if self.per_led => {
                 let leds = self.led_colors(MAX_LEDS);
@@ -137,8 +167,11 @@ impl LightSettings {
             1 => Some(LightMode::Static([color; MAX_LEDS])),
             2 => Some(match self.animation {
                 0 => LightMode::Breath { color, speed },
-                1 => LightMode::Rainbow { speed },
-                2 => LightMode::Gradient { from: color, to: hsv_to_rgb([self.second_hue, 0.85, 1.0]), speed },
+                1 => LightMode::Rainbow { speed, brightness },
+                2 => LightMode::Gradient { from: color, to: second, speed },
+                4 => LightMode::Comet { color, speed },
+                5 => LightMode::Wave { from: color, to: second, speed },
+                6 => LightMode::Sparkle { color, speed },
                 _ if profile.is_boom_arm() => LightMode::Breath { color, speed },
                 _ if profile.is_am8() => LightMode::Am8Meter { color },
                 _ => LightMode::Voice { color },
@@ -146,9 +179,71 @@ impl LightSettings {
             _ => None,
         }
     }
+
+    /// Saves the current lighting configuration as a named preset (updates in place if
+    /// a preset with the same name exists). Returns the preset's index.
+    pub fn save_preset(&mut self, name: &str) -> Option<usize> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let preset = LightPreset {
+            name: trimmed.chars().take(32).collect(),
+            light_mode: self.light_mode,
+            custom_color: self.custom_color,
+            per_led: self.per_led,
+            leds: self.leds.clone(),
+            animation: self.animation,
+            anim_speed: self.anim_speed,
+            second_hue: self.second_hue,
+            builtin_pattern: self.builtin_pattern,
+        };
+        if let Some(pos) = self
+            .presets
+            .iter()
+            .position(|existing| existing.name.eq_ignore_ascii_case(&preset.name))
+        {
+            self.presets[pos] = preset;
+            return Some(pos);
+        }
+        if self.presets.len() >= MAX_LIGHT_PRESETS {
+            return None;
+        }
+        self.presets.push(preset);
+        Some(self.presets.len() - 1)
+    }
+
+    /// Applies saved preset `index` to this model's current lighting settings.
+    pub fn apply_preset(&mut self, index: usize) -> bool {
+        let Some(preset) = self.presets.get(index).cloned() else {
+            return false;
+        };
+        self.light_mode = preset.light_mode;
+        self.custom_color = preset.custom_color;
+        self.per_led = preset.per_led;
+        self.leds = preset.leds;
+        self.animation = preset.animation;
+        self.anim_speed = preset.anim_speed;
+        self.second_hue = preset.second_hue;
+        self.builtin_pattern = preset.builtin_pattern;
+        true
+    }
+
+    pub fn delete_preset(&mut self, index: usize) -> bool {
+        if index < self.presets.len() {
+            self.presets.remove(index);
+            true
+        } else {
+            false
+        }
+    }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_auto_check_updates() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub close_action: CloseAction,
@@ -159,9 +254,45 @@ pub struct AppSettings {
     /// Model used last; preferred when several microphones are plugged in.
     #[serde(default)]
     pub last_model: String,
+    /// Automatically check GitHub Releases once per day on startup.
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// Version tag (e.g. "0.3.7") the user chose to skip.
+    #[serde(default)]
+    pub skipped_version: String,
+    /// Unix timestamp (seconds) of the last automatic update check.
+    #[serde(default)]
+    pub last_update_check: u64,
+    /// Cached HTTP ETag for GitHub Releases latest endpoint.
+    #[serde(default)]
+    pub update_etag: String,
+    /// Optional manual audio input override for renamed microphones (level meter / Voice RGB).
+    #[serde(default)]
+    pub audio_input_override: Option<String>,
+    /// One-shot notice shown after a Linux portable self-update bundled updated udev rules.
+    #[serde(default)]
+    pub udev_update_notice: bool,
     /// Lighting per model, keyed by profile id.
     #[serde(default)]
     pub devices: BTreeMap<String, LightSettings>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            close_action: CloseAction::default(),
+            sidebar_collapsed: false,
+            language: Language::default(),
+            last_model: String::new(),
+            auto_check_updates: default_auto_check_updates(),
+            skipped_version: String::new(),
+            last_update_check: 0,
+            update_etag: String::new(),
+            audio_input_override: None,
+            udev_update_notice: false,
+            devices: BTreeMap::new(),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -211,7 +342,27 @@ impl AppSettings {
                 settings.devices.insert("am8pro".to_owned(), light);
             }
         }
+        settings.normalize();
         Some(settings)
+    }
+
+    /// Clamps saved per-model pattern indices and trims excess effect names to the current
+    /// profile limits (for example AM9 12 and A9 11), keeping 0.3.5 settings compatible.
+    fn normalize(&mut self) {
+        for profile in &PROFILES {
+            let Some(light) = self.devices.get_mut(profile.id) else {
+                continue;
+            };
+            if profile.patterns > 0 {
+                let max_index = profile.patterns - 1;
+                if light.builtin_pattern > max_index {
+                    light.builtin_pattern = max_index;
+                }
+                if light.effect_names.len() > usize::from(profile.patterns) {
+                    light.effect_names.truncate(usize::from(profile.patterns));
+                }
+            }
+        }
     }
 
     pub fn light(&self, model: &str) -> LightSettings {
@@ -227,11 +378,68 @@ impl AppSettings {
             return Ok(());
         }
         let path = settings_path().ok_or("configuration directory could not be found")?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
+        self.save_to_path(&path)
+    }
+
+    /// Writes settings atomically via a same-directory temp file, flush/sync, and atomic replace.
+    pub(crate) fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = path
+            .parent()
+            .ok_or("configuration directory could not be found")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| e.to_string())
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        let tmp_path = dir.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+
+        let write_result = (|| -> Result<(), std::io::Error> {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.to_string());
+        }
+
+        if let Err(err) = atomic_replace(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn atomic_replace(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::rename(src, dst).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn atomic_replace(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let src_wide: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
     }
 }
 
@@ -381,5 +589,69 @@ mod tests {
         let Some(LightMode::Static(frame)) = restored.mode(arm) else { panic!("expected a static frame") };
         assert_eq!(frame[0], [0, 255, 0]);
         assert_eq!(frame[35], [0, 0, 255]);
+    }
+
+    #[test]
+    fn old_035_settings_clamp_am9_and_a9_pattern_indices_and_save_atomically() {
+        let json = r#"{
+            "last_model": "a9",
+            "devices": {
+                "am9": { "builtin_pattern": 14, "effect_names": ["1","2","3","4","5","6","7","8","9","10","11","12","13","14","15"] },
+                "a9":  { "builtin_pattern": 13, "effect_names": ["1","2","3","4","5","6","7","8","9","10","11","12","13"] }
+            }
+        }"#;
+        let settings = AppSettings::parse(json).unwrap();
+        assert_eq!(settings.light("am9").builtin_pattern, 11);
+        assert_eq!(settings.light("am9").effect_names.len(), 12);
+        assert_eq!(settings.light("a9").builtin_pattern, 10);
+        assert_eq!(settings.light("a9").effect_names.len(), 11);
+
+        let dir = std::env::temp_dir().join(format!("fifine-lite-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        settings.save_to_path(&path).unwrap();
+        let mut updated = settings.clone();
+        updated.last_model = "am8pro".to_owned();
+        updated.save_to_path(&path).unwrap();
+
+        let reloaded = AppSettings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reloaded.last_model, "am8pro");
+        // No leftover .tmp files in the settings directory.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lighting_presets_save_apply_overwrite_and_delete_cleanly() {
+        let mut light = LightSettings::default();
+        light.light_mode = 2;
+        light.animation = 4; // Comet
+        light.custom_color = [180.0, 0.9, 0.7];
+        assert_eq!(light.save_preset("Stream"), Some(0));
+        assert_eq!(light.presets.len(), 1);
+
+        // Overwrite same name case-insensitively.
+        light.animation = 6; // Sparkle
+        assert_eq!(light.save_preset("stream"), Some(0));
+        assert_eq!(light.presets.len(), 1);
+        assert_eq!(light.presets[0].animation, 6);
+
+        // Change current state, then re-apply preset.
+        light.light_mode = 1;
+        light.animation = 0;
+        assert!(light.apply_preset(0));
+        assert_eq!(light.light_mode, 2);
+        assert_eq!(light.animation, 6);
+
+        let arm = fifine_lite::profile::by_id(fifine_lite::profile::BM88_PRO_ID).unwrap();
+        assert!(matches!(light.mode(arm), Some(LightMode::Sparkle { .. })));
+
+        assert!(light.delete_preset(0));
+        assert!(light.presets.is_empty());
     }
 }

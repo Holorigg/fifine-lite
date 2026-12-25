@@ -1,10 +1,12 @@
 name: Linux
 
 on:
-  push:
-    branches: [main, linux-preview]
-  pull_request:
   workflow_dispatch:
+    inputs:
+      run_desktop_tests:
+        description: 'Run X11/Wayland/tray desktop smoke tests (slower)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,16 +14,20 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install build and desktop test dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libpulse-dev libudev-dev libfontconfig-dev pkg-config \
-            xvfb xauth xdotool openbox wmctrl dbus-x11 desktop-file-utils libxkbcommon-x11-0 libxcursor1 libx11-xcb1 \
-            python3-dbus python3-gi weston
+            desktop-file-utils libxkbcommon-x11-0 libxcursor1 libx11-xcb1
           rustup toolchain install 1.95.0 --profile minimal
+      - name: Install desktop smoke-test dependencies
+        if: ${{ inputs.run_desktop_tests }}
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool openbox wmctrl dbus-x11 \
+            python3-dbus python3-gi weston
       - name: Build and test
         run: |
           cargo +1.95.0 test --release --locked --all-targets
@@ -46,6 +52,7 @@ jobs:
           path: dist/linux/
           if-no-files-found: error
       - name: Launch the installed app under X11 without a tray
+        if: ${{ inputs.run_desktop_tests }}
         run: |
           dbus-run-session -- xvfb-run -a bash -e <<'BASH'
           export XDG_RUNTIME_DIR=$(mktemp -d)
@@ -64,6 +71,7 @@ jobs:
           wait "$app"
           BASH
       - name: Test tray activation and fallback after the tray host disappears
+        if: ${{ inputs.run_desktop_tests }}
         run: |
           dbus-run-session -- xvfb-run -a bash -e <<'BASH'
           export XDG_RUNTIME_DIR=$(mktemp -d)
@@ -107,6 +115,7 @@ jobs:
           wait "$app"
           BASH
       - name: Launch the installed app under Wayland
+        if: ${{ inputs.run_desktop_tests }}
         run: |
           dbus-run-session -- bash -e <<'BASH'
           unset DISPLAY

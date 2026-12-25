@@ -21,13 +21,19 @@ pub enum LightMode {
     Static(Frame),
     /// The colour fades in and out.
     Breath { color: Rgb, speed: f32 },
-    /// A full hue wheel rotating around the ring.
-    Rainbow { speed: f32 },
+    /// A full hue wheel rotating around the ring or boom arm, scaled by brightness.
+    Rainbow { speed: f32, brightness: f32 },
     /// Two colours blended around the ring, rotating.
     Gradient { from: Rgb, to: Rgb, speed: f32 },
     /// A VU ring: the number of lit LEDs follows the microphone level.
     Voice { color: Rgb },
     Am8Meter { color: Rgb },
+    /// Bright comet head with a smooth fading tail traveling across all LEDs.
+    Comet { color: Rgb, speed: f32 },
+    /// Smooth sinusoidal two-colour wave flowing continuously.
+    Wave { from: Rgb, to: Rgb, speed: f32 },
+    /// Soft per-LED firefly shimmer around the ring or boom arm.
+    Sparkle { color: Rgb, speed: f32 },
 }
 
 impl LightMode {
@@ -44,8 +50,14 @@ impl LightMode {
     pub fn rest_frame(&self, leds: usize) -> Frame {
         match *self {
             LightMode::Static(frame) => frame,
-            LightMode::Breath { color, .. } | LightMode::Voice { color } | LightMode::Am8Meter { color } => [color; MAX_LEDS],
-            LightMode::Rainbow { .. } | LightMode::Gradient { .. } => self.frame(0.0, 0.0, leds),
+            LightMode::Breath { color, .. }
+            | LightMode::Voice { color }
+            | LightMode::Am8Meter { color }
+            | LightMode::Comet { color, .. }
+            | LightMode::Sparkle { color, .. } => [color; MAX_LEDS],
+            LightMode::Rainbow { .. } | LightMode::Gradient { .. } | LightMode::Wave { .. } => {
+                self.frame(0.0, 0.0, leds)
+            }
         }
     }
 
@@ -59,8 +71,11 @@ impl LightMode {
                 let brightness = 0.12 + 0.88 * (0.5 - 0.5 * phase.cos());
                 [scale(color, brightness); MAX_LEDS]
             }
-            LightMode::Rainbow { speed } => {
-                std::array::from_fn(|i| hsv_to_rgb([(i as f32 / ring + t * speed * 0.15) * 360.0, 1.0, 1.0]))
+            LightMode::Rainbow { speed, brightness } => {
+                let v = brightness.clamp(0.05, 1.0);
+                std::array::from_fn(|i| {
+                    hsv_to_rgb([(i as f32 / ring + t * speed * 0.15) * 360.0, 1.0, v])
+                })
             }
             LightMode::Gradient { from, to, speed } => std::array::from_fn(|i| {
                 let pos = (i as f32 / ring + t * speed * 0.1).rem_euclid(1.0);
@@ -88,6 +103,34 @@ impl LightMode {
                     scale(color, 0.06 + 0.94 * fill)
                 })
             }
+            LightMode::Comet { color, speed } => {
+                let head = (t * speed * 0.45).rem_euclid(1.0) * ring;
+                let tail_len = (ring * 0.45).max(3.0);
+                std::array::from_fn(|i| {
+                    let dist = (head - i as f32).rem_euclid(ring);
+                    let intensity = if dist <= tail_len {
+                        let norm = 1.0 - dist / tail_len;
+                        0.08 + 0.92 * norm * norm
+                    } else {
+                        0.08
+                    };
+                    scale(color, intensity)
+                })
+            }
+            LightMode::Wave { from, to, speed } => std::array::from_fn(|i| {
+                let phase = (i as f32 / ring * 2.0 - t * speed * 0.6) * std::f32::consts::TAU;
+                let k = 0.5 + 0.5 * phase.sin();
+                mix(from, to, k)
+            }),
+            LightMode::Sparkle { color, speed } => std::array::from_fn(|i| {
+                // Deterministic irrational-ratio phases per LED create organic firefly shimmer.
+                let idx = i as f32 + 1.0;
+                let p1 = (t * speed * (1.1 + (idx * 0.37).sin().abs() * 0.9) + idx * 2.399_963)
+                    .sin();
+                let p2 = (t * speed * 0.65 + idx * 1.618_034).cos();
+                let shimmer = ((p1 * 0.5 + 0.5) * (p2 * 0.5 + 0.5)).powf(2.0);
+                scale(color, 0.14 + 0.86 * shimmer)
+            }),
         }
     }
 }
@@ -162,5 +205,25 @@ mod tests {
             let frame = mode.frame(step as f32 * 0.1, 0.0, 12);
             assert!(frame[0][0] <= 200 && frame[0][1] <= 100);
         }
+    }
+
+    #[test]
+    fn rainbow_brightness_and_new_animations_cover_boom_arm_and_mic_rings() {
+        let dim = LightMode::Rainbow { speed: 1.0, brightness: 0.25 }.frame(0.0, 0.0, 36);
+        let max_dim = dim.iter().flatten().copied().max().unwrap();
+        assert!(max_dim <= 65 && max_dim >= 60);
+
+        let comet = LightMode::Comet { color: [0, 200, 255], speed: 1.0 };
+        let f0 = comet.frame(0.0, 0.0, 36);
+        let f1 = comet.frame(0.5, 0.0, 36);
+        assert_ne!(f0, f1);
+        assert!(f0[0][2] > f0[18][2]);
+
+        let wave = LightMode::Wave { from: [255, 0, 0], to: [0, 0, 255], speed: 1.0 };
+        assert_ne!(wave.frame(0.0, 0.0, 12), wave.frame(0.4, 0.0, 12));
+
+        let sparkle = LightMode::Sparkle { color: [180, 120, 255], speed: 1.0 };
+        let sf = sparkle.frame(0.3, 0.0, 36);
+        assert!(sf.iter().all(|rgb| rgb[0] <= 180 && rgb[1] <= 120));
     }
 }

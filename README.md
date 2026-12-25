@@ -24,9 +24,13 @@ installed or running.
 - **Equalizer** – 10 points for the microphone and for the headphone output, the presets
   from Genie, drag points on the curve or type exact values, import and export in Genie's
   format.
-- **Lighting** – the built-in effects (with your own labels for them), a custom colour for
-  the whole ring or for each LED, and animations: breathing, rainbow, gradient and a
-  voice-reactive level ring.
+- **Lighting** – the built-in effects (with your own labels for them), user lighting
+  presets, a custom colour for the whole ring or for each LED, and animations: breathing,
+  rainbow (with brightness control), gradient, comet, wave, sparkle and a voice-reactive
+  level ring.
+- **CLI shortcuts** – while FIFINE Lite is running (even in the tray), you can bind
+  `fifine-lite --toggle-mute`, `--mute`, `--unmute`, or `--light-toggle` to keyboard
+  macros, Stream Deck, or Wayland/Hyprland keybinds.
 - **Several devices** – every recognized device that is plugged in appears in a
   picker; each model keeps its own lighting settings.
 - **Tray** – closes to the tray, the icon turns red while the microphone is muted, the menu
@@ -39,19 +43,32 @@ or voice effects simply has no such controls.
 
 ## Supported devices
 
+Detection (seeing the USB/HID device) and hardware-verified control are tracked separately:
+
 | Model | Status | Controls |
 |---|---|---|
-| AM8 Pro | Tested on hardware | Everything above |
-| AM9 | Untested | Mute, noise suppression, voice effects, EQ, lighting |
-| A9 (`01A9`, `02A9`) | Untested | Mute, noise suppression, voice effects, pickup pattern, EQ, lighting |
-| A8 Plus | Untested | Lighting (custom colours and animations) |
-| AM8 (`3142:A010`) | Beta | RGB on the verified B5 0.7.4 build, including a voice meter centred below the mute light. B5 0.7.3 and unknown builds are detection-only ([#2](https://github.com/Holorigg/fifine-lite/issues/2)). |
-| AM68 | Untested | Mute, noise suppression (3 levels), gain, headphone volume, monitor mix, EQ, lighting |
-| BM88 Pro (`3142:0088`) | Beta | All 36 LEDs: one colour, per-LED colours, breathing, rainbow, gradient |
+| AM8 Pro (`3142:01A8`) | Verified on hardware | Everything above |
+| AM9 (`3142:A009`) | Unverified on hardware | Mute, noise suppression, voice effects, EQ, lighting (12 built-in effects, BGR) |
+| A9 (`3142:02A9`) | Unverified on hardware | Mute, noise suppression, voice effects, pickup pattern, EQ, lighting (11 built-in effects, BGR reversed) |
+| A9 (`3142:01A9`) | Detection alias (unconfirmed revision) | Recognized as an unconfirmed A9 revision ([#5](https://github.com/Holorigg/fifine-lite/issues/5)); compatibility pending owner diagnostics |
+| A8 Plus (`3142:0A80`) | Unverified on hardware | Lighting (custom colours and animations) |
+| AM8 (`3142:A010`) | Beta (owner-reported B5 0.7.4) | RGB only on the verified B5 0.7.4 build, including a voice meter centred below the mute lamp. B5 0.7.3 and unverified builds are detection-only ([#2](https://github.com/Holorigg/fifine-lite/issues/2), [#4](https://github.com/Holorigg/fifine-lite/issues/4)). |
+| AM68 (`3142:0A68`) | Unverified on hardware | Mute, noise suppression (3 levels), gain, headphone volume, monitor mix, EQ, lighting |
+| BM88 Pro (`3142:0088`) | Beta (unverified on hardware) | All 36 LEDs: one colour, per-LED colours, breathing, rainbow, gradient |
 
-"Untested" and beta models are marked with a **β** next to the model name.
-Reports from owners are very welcome: open an issue and attach the output of
-`cargo run --release --example probe`.
+Unverified and beta models are marked with a **β** next to the model name.
+
+### Built-in Diagnostics
+
+If your device is not detected or behaves unexpectedly, open **Settings → Diagnostics**
+(or click **Diagnostics** directly on the **Not connected** banner). You do not need to
+compile anything from source:
+
+- Standard diagnostics is read-only and sends no active HID commands or audio capture.
+- **Extended diagnostics** shows what will be checked before running read-only open/status probes.
+- **Copy report** and **Save report** export the same anonymized English-only report (no
+  serial numbers, usernames, computer names, file paths, or raw dumps) that you can attach
+  to a GitHub issue.
 
 fifine headsets and SC sound cards are not supported.
 
@@ -94,7 +111,10 @@ the checksums of the files.
 - The voice level meter opens the microphone only while the mixer page is on screen, so
   Windows shows "microphone in use" only then. The voice-reactive lighting keeps it open
   for as long as it is selected.
-- The app never sends anything over the network.
+- **Updates** – checks GitHub Releases at most once per day (can be disabled in Settings).
+  Windows installer/portable and Linux portable verify `SHA256SUMS` and update in place;
+  DEB and Arch/CachyOS builds download the verified package and provide the `apt`/`pacman` command.
+- The app sends no telemetry or device data over the network; the only network request is the optional GitHub Releases update check.
 
 ## How it works
 
@@ -112,6 +132,7 @@ setting sits in the state report. The window is laid out from the same descripti
 | `src/profile.rs` | Per-model tables |
 | `src/protocol.rs` | Packet building and state report parsing |
 | `src/device.rs` | The HID thread: discovery, commands, lighting stream, polling |
+| `src/diagnostics/` | Built-in Windows/Linux USB+HID diagnostics, privacy filter and report formatter |
 | `src/light.rs` | Colour frames and animations |
 | `src/eq.rs`, `src/editor.rs` | Equalizer presets, curve and editing rules |
 | `src/main.rs`, `ui/app.slint` | The app and its [Slint](https://slint.dev) interface |
