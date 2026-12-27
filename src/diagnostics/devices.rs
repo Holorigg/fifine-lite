@@ -481,6 +481,7 @@ pub fn correlate_diagnostics(
         let audio_input = match_audio_input(profile_match.profile(), single_mic, audio_inventory);
         let (status, result_summary, next_step_hint) = classify_device_outcome(
             profile_match,
+            &sys_dev.usb_interfaces,
             &hid_diags,
             &device_exchange,
             any_connected,
@@ -569,6 +570,7 @@ pub fn correlate_diagnostics(
         let audio_input = match_audio_input(profile_match.profile(), total_mics <= 1, audio_inventory);
         let (status, result_summary, next_step_hint) = classify_device_outcome(
             profile_match,
+            &[],
             &hid_diags,
             &device_exchange,
             any_connected,
@@ -690,6 +692,7 @@ fn merge_runtime_exchange(target: &mut ExchangeDiagnostic, rec: &RuntimeDeviceRe
 
 fn classify_device_outcome(
     profile_match: ProfileMatch,
+    usb_interfaces: &[UsbInterfaceSummary],
     hid_interfaces: &[HidInterfaceDiagnostic],
     exchange: &ExchangeDiagnostic,
     any_connected: bool,
@@ -728,6 +731,26 @@ fn classify_device_outcome(
         .collect();
 
     if selected.is_empty() {
+        // An accessible consumer collection says nothing about the AM8 control node.
+        if system.linux_distro.is_some()
+            && matches!(profile_match, ProfileMatch::Exact(p) if p.is_am8())
+            && hid_interfaces.iter().all(|h| {
+                h.selection == SelectionDecision::Skipped(crate::device::SkipReason::ConsumerControls)
+            })
+            && usb_interfaces.iter().any(|iface| {
+                iface.interface_number == Some(4)
+                    && iface.class_label == "HID"
+                    && iface.driver_label.is_none()
+                    && !iface.has_hid_child
+            })
+        {
+            return (
+                DeviceStatusKind::MissingControlNode,
+                "USB interface 4 advertises HID. Lite found no driver or hidraw node for it in sysfs.".to_owned(),
+                Some("Share this report with the maintainer. The hidraw permission rule only applies to existing nodes.".to_owned()),
+            );
+        }
+
         let am8_wrong_iface = hid_interfaces.iter().any(|h| {
             matches!(
                 h.selection,

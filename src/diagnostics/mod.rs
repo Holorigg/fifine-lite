@@ -272,6 +272,7 @@ pub enum DeviceStatusKind {
     Detected,
     UnknownModel,
     NoHidInterface,
+    MissingControlNode,
     FilteredOut,
     AccessDenied,
     DeviceBusy,
@@ -287,6 +288,7 @@ impl DeviceStatusKind {
             DeviceStatusKind::Detected => "detected",
             DeviceStatusKind::UnknownModel => "unknown model",
             DeviceStatusKind::NoHidInterface => "no HID interface detected",
+            DeviceStatusKind::MissingControlNode => "control node not found",
             DeviceStatusKind::FilteredOut => "filtered out by Lite selection rules",
             DeviceStatusKind::AccessDenied => "access denied",
             DeviceStatusKind::DeviceBusy => "device busy",
@@ -832,6 +834,128 @@ mod tests {
         assert!(!text.contains("secret-hypr-id"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn am8_with_consumer_controls_only() -> SystemUsbDevice {
+        let root = unique_temp_dir("am8-no-control");
+        let usb = root.join("usb");
+        let dev = usb.join("1-2");
+        let consumer = dev.join("iface_3").join("hid");
+        fs::create_dir_all(consumer.join("hidraw").join("hidraw17")).unwrap();
+        fs::create_dir_all(dev.join("iface_4")).unwrap();
+        fs::write(dev.join("idVendor"), "3142").unwrap();
+        fs::write(dev.join("idProduct"), "a010").unwrap();
+        for number in [3, 4] {
+            let iface = dev.join(format!("iface_{number}"));
+            fs::write(iface.join("bInterfaceNumber"), format!("{number:02}")).unwrap();
+            fs::write(iface.join("bInterfaceClass"), "03").unwrap();
+        }
+        fs::write(consumer.join("report_descriptor"), sample_consumer_hid_descriptor()).unwrap();
+        let devices = inspect_sysfs_usb_tree(&usb, &root.join("dev"), &|_| LinuxNodeAccess {
+            node_present: true,
+            user_rw: AccessCheckResult::Allowed,
+            ..Default::default()
+        });
+        fs::remove_dir_all(root).unwrap();
+        devices.into_iter().next().unwrap()
+    }
+
+    fn diagnose_am8_layout(system: SystemInfo, devices: Vec<SystemUsbDevice>) -> DiagnosticsReport {
+        let udev = system.linux_distro.as_ref().map(|_| LinuxUdevSummary {
+            hint: Some("install rule".into()),
+            ..Default::default()
+        });
+        correlate_diagnostics(
+            DiagnosticsMode::Standard,
+            system,
+            devices,
+            HidApiSnapshot { available: true, ..Default::default() },
+            Some(&AudioInputInventory::from_device_names(["fifine AM8"])),
+            &RuntimeDiagnosticsSnapshot::default(),
+            udev,
+        )
+    }
+
+    #[test]
+    fn scenario_issue_4_am8_consumer_controls_without_a_linux_control_node() {
+        let am8 = am8_with_consumer_controls_only();
+        assert!(am8.usb_interfaces[0].has_hid_child);
+        assert!(!am8.usb_interfaces[1].has_hid_child);
+        let report = diagnose_am8_layout(cachyos_system(), vec![am8]);
+        let device = &report.devices[0];
+        assert_eq!(device.audio_input, AudioMatchStatus::DetectedExact);
+        assert_eq!(device.exchange.b5, B5ProbeOutcome::NotTested);
+        let text = format_report(&report);
+        assert!(text.contains("Status: control node not found"));
+        assert!(text.contains("USB interface 4"));
+        assert!(text.contains("Selection: skipped (consumer controls)"));
+        assert!(!text.contains("install rule"));
+        assert!(!text.contains("hidraw17"));
+        let card = technical_card_for_device(device);
+        assert_eq!(card.firmware_version, "unknown");
+        assert_eq!(card.available_features, ["RGB control interface unavailable"]);
+    }
+
+    #[test]
+    fn extended_open_of_am8_consumer_controls_is_not_a_firmware_check() {
+        let am8 = am8_with_consumer_controls_only();
+        let consumer = HidApiDeviceEntry {
+            path_token: am8.hid_interfaces[0].path_token.unwrap(),
+            vendor_id: am8.vendor_id,
+            product_id: am8.product_id,
+            bcd_device: Some(0x0100),
+            manufacturer: None,
+            product: None,
+            interface_number: 3,
+            usage_page: 0x000c,
+            usage: 0x0001,
+            unit_token: "am8".into(),
+            extended_open: OpenOutcome::Success,
+            extended_b5: B5ProbeOutcome::NotTested,
+            probe_latency_ms: Some(0),
+        };
+        let report = correlate_diagnostics(
+            DiagnosticsMode::Extended,
+            cachyos_system(),
+            vec![am8],
+            HidApiSnapshot { available: true, error: None, devices: vec![consumer] },
+            None,
+            &RuntimeDiagnosticsSnapshot::default(),
+            None,
+        );
+        assert_eq!(report.devices.len(), 1);
+        assert_eq!(report.devices[0].status, DeviceStatusKind::MissingControlNode);
+        let text = format_report(&report);
+        assert!(text.contains("Open: success"));
+        assert!(!text.contains("Firmware:"));
+    }
+
+    #[test]
+    fn missing_control_node_requires_an_unbound_linux_am8_interface_and_no_fallback() {
+        let am8 = am8_with_consumer_controls_only();
+        // A different interface number can still carry the actual control collection.
+        let mut fallback = am8.clone();
+        fallback.group_token = opaque_path_token("1-3");
+        fallback.hid_interfaces[0].path_token = Some(opaque_path_token("/dev/hidraw18"));
+        fallback.hid_interfaces[0].usage_page = Some(0xff00);
+        fallback.hid_interfaces[0].usage = Some(0x55aa);
+        let mixed = diagnose_am8_layout(cachyos_system(), vec![am8.clone(), fallback]);
+        assert_eq!(mixed.devices[0].status, DeviceStatusKind::MissingControlNode);
+        assert_eq!(mixed.devices[1].status, DeviceStatusKind::Detected);
+        assert!(format_report(&mixed).contains("Hint: install rule"));
+
+        let mut without_iface4 = am8.clone();
+        without_iface4.usb_interfaces.pop();
+        let mut bound = am8.clone();
+        bound.usb_interfaces[1].driver_label = Some("usbhid".into());
+        let mut pro = am8.clone();
+        pro.product_id = 0x01a8;
+        for device in [without_iface4, bound, pro] {
+            let other = diagnose_am8_layout(cachyos_system(), vec![device]);
+            assert_eq!(other.devices[0].status, DeviceStatusKind::FilteredOut);
+        }
+        let windows = diagnose_am8_layout(windows_system(), vec![am8]);
+        assert_eq!(windows.devices[0].status, DeviceStatusKind::FilteredOut);
     }
 
     #[test]

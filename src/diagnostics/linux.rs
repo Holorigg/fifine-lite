@@ -213,7 +213,8 @@ pub fn inspect_sysfs_usb_tree(
                 dev_root,
                 access_checker,
             );
-            let has_hid_child = !found_hids.is_empty() || class_code == Some(0x03);
+            // A USB interface can advertise the HID class without a Linux HID child.
+            let has_hid_child = !found_hids.is_empty();
             usb_interfaces.push(UsbInterfaceSummary {
                 interface_number: iface_num,
                 class_label,

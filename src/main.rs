@@ -604,6 +604,7 @@ impl App {
                     DeviceStatusKind::FirmwareLimitation
                     | DeviceStatusKind::UnknownModel
                     | DeviceStatusKind::NoHidInterface
+                    | DeviceStatusKind::MissingControlNode
                     | DeviceStatusKind::FilteredOut => 1,
                     DeviceStatusKind::AccessDenied
                     | DeviceStatusKind::DeviceBusy
@@ -641,7 +642,8 @@ impl App {
             if let Some(diag_dev) = report
                 .devices
                 .iter()
-                .find(|d| d.product_id == active.product_id)
+                // A previous scan or a second AM8 may have the same PID but no control node.
+                .find(|d| d.product_id == active.product_id && d.status != DeviceStatusKind::MissingControlNode)
             {
                 let mut card = technical_card_for_device(diag_dev);
                 // Prefer live firmware version from the active connection if already known.

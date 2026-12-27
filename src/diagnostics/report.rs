@@ -43,6 +43,8 @@ pub fn technical_card_for_device(device: &UsbDeviceDiagnostic) -> DeviceTechnica
         if profile.is_am8() {
             if device.exchange.b5.lighting_allowed() {
                 features.push("RGB lighting");
+            } else if device.status == DeviceStatusKind::MissingControlNode {
+                features.push("RGB control interface unavailable");
             } else {
                 features.push("RGB lighting unavailable on this firmware");
             }
@@ -123,7 +125,9 @@ pub fn format_report(report: &DiagnosticsReport) -> String {
     }
 
     if let Some(udev) = &report.linux_udev {
-        write_linux_udev_section(&mut out, udev);
+        let only_missing_nodes = !report.devices.is_empty()
+            && report.devices.iter().all(|d| d.status == DeviceStatusKind::MissingControlNode);
+        write_linux_udev_section(&mut out, udev, !only_missing_nodes);
     }
 
     if report.devices.is_empty() {
@@ -141,7 +145,7 @@ pub fn format_report(report: &DiagnosticsReport) -> String {
     out
 }
 
-fn write_linux_udev_section(out: &mut String, udev: &LinuxUdevSummary) {
+fn write_linux_udev_section(out: &mut String, udev: &LinuxUdevSummary, show_hint: bool) {
     let _ = writeln!(out);
     let _ = writeln!(out, "[Linux udev]");
     let _ = writeln!(
@@ -202,7 +206,7 @@ fn write_linux_udev_section(out: &mut String, udev: &LinuxUdevSummary) {
             );
         }
     }
-    if let Some(hint) = &udev.hint {
+    if let Some(hint) = &udev.hint && show_hint {
         let _ = writeln!(out, "Hint: {hint}");
     }
 }
