@@ -649,7 +649,11 @@ impl App {
             if let Some(diag_dev) = report
                 .devices
                 .iter()
-                .find(|d| d.product_id == active.product_id)
+                // A previous scan or a second AM8 may have the same PID but no control node.
+                .find(|d| {
+                    d.product_id == active.product_id
+                        && d.status != DeviceStatusKind::ControlNodeMissing
+                })
             {
                 let mut card = technical_card_for_device(diag_dev);
                 // Prefer live firmware version from the active connection if already known.

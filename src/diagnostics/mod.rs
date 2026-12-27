@@ -1148,4 +1148,126 @@ mod tests {
         assert!(text.contains("Mode: standard\n"));
         assert!(text.is_ascii(), "live diagnostics report contained non-ASCII: {text}");
     }
+
+    #[test]
+    fn missing_am8_control_node_keeps_consumer_open_separate_and_avoids_firmware_blame() {
+        let root = unique_temp_dir("am8-missing-control-pr6");
+        let usb = root.join("usb");
+        let dev = usb.join("1-2");
+        let consumer = dev.join("iface_3").join("hid");
+        fs::create_dir_all(consumer.join("hidraw").join("hidraw17")).unwrap();
+        fs::create_dir_all(dev.join("iface_4")).unwrap();
+        fs::write(dev.join("idVendor"), "3142").unwrap();
+        fs::write(dev.join("idProduct"), "a010").unwrap();
+        for number in [3, 4] {
+            let iface = dev.join(format!("iface_{number}"));
+            fs::write(iface.join("bInterfaceNumber"), format!("{number:02}")).unwrap();
+            fs::write(iface.join("bInterfaceClass"), "03").unwrap();
+        }
+        fs::write(dev.join("iface_4").join("bNumEndpoints"), "00").unwrap();
+        fs::write(
+            consumer.join("report_descriptor"),
+            [0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xc0],
+        )
+        .unwrap();
+
+        let sys_usb = inspect_sysfs_usb_tree(&usb, &root.join("dev"), &|_| LinuxNodeAccess {
+            node_present: true,
+            mode_octal: Some(0o660),
+            has_acl: Some(true),
+            user_rw: AccessCheckResult::Allowed,
+        });
+        assert_eq!(sys_usb.len(), 1);
+        assert!(sys_usb[0].usb_interfaces[0].has_hid_child);
+        assert!(!sys_usb[0].usb_interfaces[1].has_hid_child);
+
+        // Extended open on MI_03 consumer controls must never look like a valid AM8 B5 check.
+        let consumer_entry = HidApiDeviceEntry {
+            path_token: opaque_path_token("/dev/hidraw17"),
+            vendor_id: 0x3142,
+            product_id: 0xa010,
+            bcd_device: Some(0x0100),
+            manufacturer: Some("FIFINE".to_owned()),
+            product: Some("FIFINE AM8".to_owned()),
+            interface_number: 3,
+            usage_page: 0x000c,
+            usage: 0x0001,
+            unit_token: "am8-consumer".to_owned(),
+            extended_open: OpenOutcome::Success,
+            extended_b5: B5ProbeOutcome::NotTested,
+            probe_latency_ms: Some(4),
+        };
+        let report = correlate_diagnostics(
+            DiagnosticsMode::Extended,
+            cachyos_system(),
+            sys_usb.clone(),
+            HidApiSnapshot {
+                available: true,
+                error: None,
+                devices: vec![consumer_entry],
+            },
+            None,
+            &RuntimeDiagnosticsSnapshot::default(),
+            None,
+        );
+        assert_eq!(report.devices.len(), 1);
+        assert_eq!(report.devices[0].status, DeviceStatusKind::ControlNodeMissing);
+        let text = format_report(&report);
+        assert!(text.contains("Open: success"));
+        assert!(!text.contains("Firmware:"));
+
+        // Technical card must not blame firmware when MI_04 control node is missing.
+        let card = technical_card_for_device(&report.devices[0]);
+        assert!(card.available_features.contains(&"RGB control interface unavailable"));
+        assert!(!card.available_features.contains(&"RGB lighting unavailable on this firmware"));
+
+        // Mixed layout: one AM8 missing MI_04 control node + another AM8 with fallback vendor HID.
+        let mut fallback = sys_usb[0].clone();
+        fallback.group_token = opaque_path_token("1-3");
+        fallback.hid_interfaces[0].path_token = Some(opaque_path_token("/dev/hidraw18"));
+        fallback.hid_interfaces[0].usage_page = Some(0xff00);
+        fallback.hid_interfaces[0].usage = Some(0x55aa);
+        let mixed = correlate_diagnostics(
+            DiagnosticsMode::Standard,
+            cachyos_system(),
+            vec![sys_usb[0].clone(), fallback],
+            HidApiSnapshot {
+                available: true,
+                error: None,
+                devices: Vec::new(),
+            },
+            None,
+            &RuntimeDiagnosticsSnapshot::default(),
+            None,
+        );
+        assert_eq!(mixed.devices[0].status, DeviceStatusKind::ControlNodeMissing);
+        assert_eq!(mixed.devices[1].status, DeviceStatusKind::Detected);
+
+        // Windows AM8 and AM8 Pro without vendor interface remain FilteredOut.
+        let mut pro = sys_usb[0].clone();
+        pro.product_id = 0x01a8;
+        let pro_report = correlate_diagnostics(
+            DiagnosticsMode::Standard,
+            cachyos_system(),
+            vec![pro],
+            HidApiSnapshot { available: true, error: None, devices: Vec::new() },
+            None,
+            &RuntimeDiagnosticsSnapshot::default(),
+            None,
+        );
+        assert_eq!(pro_report.devices[0].status, DeviceStatusKind::FilteredOut);
+
+        let win_report = correlate_diagnostics(
+            DiagnosticsMode::Standard,
+            windows_system(),
+            sys_usb,
+            HidApiSnapshot { available: true, error: None, devices: Vec::new() },
+            None,
+            &RuntimeDiagnosticsSnapshot::default(),
+            None,
+        );
+        assert_eq!(win_report.devices[0].status, DeviceStatusKind::FilteredOut);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -48,6 +48,8 @@ pub fn technical_card_for_device(device: &UsbDeviceDiagnostic) -> DeviceTechnica
             }
             if device.exchange.b5.lighting_allowed() {
                 features.push("RGB lighting");
+            } else if device.status == DeviceStatusKind::ControlNodeMissing {
+                features.push("RGB control interface unavailable");
             } else {
                 features.push("RGB lighting unavailable on this firmware");
             }
