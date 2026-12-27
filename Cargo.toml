@@ -1,6 +1,6 @@
 [package]
 name = "fifine-lite"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 description = "Lightweight control app for FIFINE USB microphones and BM88 Pro lighting"
 license = "GPL-3.0-only"
