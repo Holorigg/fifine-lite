@@ -1696,13 +1696,13 @@ fn wire_tick(app: &Rc<App>) -> slint::Timer {
             ui.set_clip_error(d.error);
         }
         let wanted = on_screen
-            && ui.get_page() == 0
+            && matches!(ui.get_page(), 0 | 5)
             && ui.get_device_ready()
             && app_in_foreground(&ui)
             && !PREVIEW.load(Ordering::Relaxed)
             && !state.profile.get().is_boom_arm();
         state.level.set_wanted(Consumer::Meter, wanted);
-        let active = wanted && state.level.capturing();
+        let active = (wanted || clips.recording() != 0) && state.level.capturing();
         if ui.get_level_active() != active {
             ui.set_level_active(active);
         }

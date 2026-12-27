@@ -610,3 +610,21 @@ msgstr "Проверьте выбранный вход и устройство �
 
 msgid "Uses the input selected in Settings and your default playback device."
 msgstr "Используются вход из настроек и устройство вывода по умолчанию."
+
+msgid "SOUND & PROCESSING"
+msgstr "ЗВУК И ОБРАБОТКА"
+
+msgid "EQ preset"
+msgstr "Пресет EQ"
+
+msgid "Edit curve…"
+msgstr "Кривая…"
+
+msgid "Voice effect"
+msgstr "Эффект голоса"
+
+msgid "Pickup pattern"
+msgstr "Направленность"
+
+msgid "Monitoring"
+msgstr "Мониторинг"

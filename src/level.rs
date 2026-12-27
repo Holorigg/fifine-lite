@@ -241,6 +241,19 @@ pub fn list_audio_input_names() -> Vec<String> {
     names
 }
 
+/// Returns true only for stream errors that actually invalidate or disconnect the audio stream.
+/// Transient buffer xruns (such as WASAPI's initial `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`),
+/// automatic route changes, and realtime-priority denials keep the stream running and must not
+/// trigger teardown/reopen loops.
+pub(crate) fn is_fatal_stream_error(error: &cpal::Error) -> bool {
+    !matches!(
+        error.kind(),
+        cpal::ErrorKind::Xrun
+            | cpal::ErrorKind::DeviceChanged
+            | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
 #[derive(Clone)]
 pub struct LevelMonitor {
     pub audition: crate::audition::Audition,
@@ -285,7 +298,7 @@ impl LevelMonitor {
         }
     }
 
-    /// Chooses the microphone to capture. A generic FIFINE input requires a single HID microphone.
+        /// Chooses the microphone to capture. A generic FIFINE input requires a single HID microphone.
     pub(crate) fn set_target(&self, profile: Option<&'static Profile>, allow_generic: bool) {
         let next = profile.map(|profile| CaptureTarget { profile, allow_generic });
         let mut target = self.target.lock().unwrap();
@@ -320,7 +333,7 @@ impl LevelMonitor {
             let target = *self.target.lock().unwrap();
             let override_name = self.override_input.lock().unwrap().clone();
             let Some(target) = target.filter(|_| self.any_wanted()) else {
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(50));
                 continue;
             };
             let healthy = Arc::new(AtomicBool::new(true));
@@ -335,7 +348,7 @@ impl LevelMonitor {
                         );
                     }
                     while self.capturing() && self.any_wanted() && healthy.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(100));
+                        thread::sleep(Duration::from_millis(50));
                     }
                     self.active.store(false, Ordering::Relaxed);
                     drop(stream);
@@ -415,7 +428,11 @@ impl LevelMonitor {
             };
             peak.store(held.to_bits(), Ordering::Relaxed);
         };
-        let on_error = move |_| healthy.store(false, Ordering::Relaxed);
+        let on_error = move |err: cpal::Error| {
+            if is_fatal_stream_error(&err) {
+                healthy.store(false, Ordering::Relaxed);
+            }
+        };
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 config,
@@ -488,5 +505,15 @@ mod tests {
         assert_eq!(select("am8", true, &[generic, pro]), None);
         assert_eq!(select("am8pro", false, &[generic, pro]), Some(1));
         assert_eq!(select("am8pro", false, &[pro, pro]), None);
+    }
+
+    #[test]
+    fn non_fatal_stream_errors_do_not_restart_capture() {
+        assert!(!is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::Xrun)));
+        assert!(!is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::DeviceChanged)));
+        assert!(!is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::RealtimeDenied)));
+        assert!(is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable)));
+        assert!(is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::StreamInvalidated)));
+        assert!(is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::HostUnavailable)));
     }
 }

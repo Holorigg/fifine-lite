@@ -7,11 +7,29 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const SECONDS: usize = 8;
-#[derive(Clone, Default)]
+const BAR_COUNT: usize = 80;
+
+#[derive(Clone)]
 struct Clip {
     rate: u32,
     pcm: Vec<f32>,
+    bars: [f32; BAR_COUNT],
+    mono_acc: f32,
+    mono_count: usize,
 }
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self {
+            rate: 0,
+            pcm: Vec::new(),
+            bars: [0.0; BAR_COUNT],
+            mono_acc: 0.0,
+            mono_count: 0,
+        }
+    }
+}
+
 impl Clip {
     fn sample(&self, pos: f64) -> f32 {
         let i = pos as usize;
@@ -19,16 +37,45 @@ impl Clip {
         let y = self.pcm.get(i + 1).copied().unwrap_or(x);
         (x + (y - x) * pos.fract() as f32).clamp(-1., 1.)
     }
-    fn bars(&self) -> Vec<f32> {
-        let step = (self.rate as usize * SECONDS / 80).max(1);
-        let mut bars: Vec<_> = self
-            .pcm
-            .chunks(step)
-            .take(80)
-            .map(|p| p.iter().fold(0.0f32, |a, s| a.max(s.abs())).sqrt())
-            .collect();
-        bars.resize(80, 0.);
-        bars
+
+    /// Reads an interpolated sample with a short 3 ms fade-in / fade-out envelope
+    /// so playback starts and ends cleanly without clicks.
+    fn sample_smooth(&self, pos: f64) -> f32 {
+        let raw = self.sample(pos);
+        let len = self.pcm.len() as f64;
+        if len <= 1.0 || self.rate == 0 {
+            return raw;
+        }
+        let fade = (f64::from(self.rate) * 0.003).min(len * 0.25);
+        if fade < 1.0 {
+            return raw;
+        }
+        let env = if pos < fade {
+            (pos / fade).clamp(0.0, 1.0)
+        } else if pos > len - fade {
+            ((len - pos) / fade).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        raw * env as f32
+    }
+
+    /// Appends one mono sample and updates its waveform bar in O(1), so the UI thread
+    /// never needs to scan the full PCM buffer while holding the lock.
+    fn push_mono(&mut self, value: f32, limit: usize) {
+        if self.pcm.len() >= limit {
+            return;
+        }
+        let idx = self.pcm.len();
+        self.pcm.push(value);
+        let step = (self.rate as usize * SECONDS / BAR_COUNT).max(1);
+        let bucket = idx / step;
+        if bucket < BAR_COUNT {
+            let level = value.abs().sqrt();
+            if level > self.bars[bucket] {
+                self.bars[bucket] = level;
+            }
+        }
     }
 }
 
@@ -40,6 +87,7 @@ struct Slots {
     error: bool,
     dirty: bool,
 }
+
 #[derive(Clone, Default)]
 pub struct Audition {
     slots: Arc<Mutex<Slots>>,
@@ -59,6 +107,7 @@ impl Audition {
     pub fn recording(&self) -> u8 {
         self.recording.load(Ordering::Acquire)
     }
+
     pub fn record(&self, slot: u8) {
         if !(1..=2).contains(&slot) {
             return;
@@ -69,19 +118,24 @@ impl Audition {
         }
         s.clips[usize::from(slot - 1)] = Clip {
             rate: 0,
-            pcm: Vec::with_capacity(SECONDS * 192000),
+            pcm: Vec::with_capacity(SECONDS * 192_000),
+            bars: [0.0; BAR_COUNT],
+            mono_acc: 0.0,
+            mono_count: 0,
         };
         s.started = Some(Instant::now());
         s.dirty = true;
         s.error = false;
         self.recording.store(slot, Ordering::Release);
     }
+
     pub fn stop(&self) {
         self.playback.store(0, Ordering::Release);
         if self.recording.swap(0, Ordering::AcqRel) != 0 {
             self.slots.lock().unwrap().dirty = true;
         }
     }
+
     pub fn clear(&self) {
         self.stop();
         let mut s = self.slots.lock().unwrap();
@@ -89,13 +143,25 @@ impl Audition {
         s.error = false;
         s.dirty = true;
     }
-    /// Real-time callback. Never block the audio driver on UI drawing or playback.
+
+    /// Real-time callback. Acquires the short-held slots lock without blocking on UI rendering;
+    /// `display()` only copies fixed 80-float arrays so contention is sub-microsecond.
     pub(crate) fn push(&self, rate: u32, channels: usize, samples: &mut dyn Iterator<Item = f32>) -> f32 {
-        let Ok(mut slots) = self.slots.try_lock() else {
-            return samples.fold(0f32, |v, x| v.max(x.abs()));
+        let mut guard = self.slots.try_lock();
+        if guard.is_err() {
+            for _ in 0..8 {
+                std::hint::spin_loop();
+                guard = self.slots.try_lock();
+                if guard.is_ok() {
+                    break;
+                }
+            }
+        }
+        let Ok(mut slots) = guard else {
+            return samples.fold(0f32, |v, x| v.max(x.abs())).min(1.0);
         };
         let slot = self.recording();
-        if slot == 0 || channels == 0 || !(8000..=192000).contains(&rate) {
+        if slot == 0 || channels == 0 || !(8000..=192_000).contains(&rate) {
             return 0.;
         }
         let clip = &mut slots.clips[(slot - 1) as usize];
@@ -107,17 +173,18 @@ impl Audition {
         }
         clip.rate = rate;
         let limit = rate as usize * SECONDS;
+        let inv_channels = 1.0 / channels as f32;
         let mut peak = 0f32;
-        let mut mono = 0.;
-        for (i, sample) in samples.enumerate() {
+        for sample in samples {
             let v = if sample.is_finite() { sample.clamp(-1., 1.) } else { 0. };
             peak = peak.max(v.abs());
-            mono += v;
-            if i % channels == channels - 1 {
-                if clip.pcm.len() < limit {
-                    clip.pcm.push(mono / channels as f32);
-                }
-                mono = 0.;
+            clip.mono_acc += v;
+            clip.mono_count += 1;
+            if clip.mono_count >= channels {
+                let mono = clip.mono_acc * inv_channels;
+                clip.mono_acc = 0.0;
+                clip.mono_count = 0;
+                clip.push_mono(mono, limit);
             }
         }
         if clip.pcm.len() >= limit {
@@ -128,24 +195,32 @@ impl Audition {
     }
 
     pub fn display(&self) -> Option<Display> {
-        let mut s = self.slots.lock().unwrap();
-        if self.recording() != 0 && s.started.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
-            self.recording.store(0, Ordering::Release);
-            s.error = true;
-            s.dirty = true;
-        }
-        if !s.dirty {
-            return None;
-        }
-        s.dirty = false;
+        let (bars, times, recording, playing, error) = {
+            let mut s = self.slots.lock().unwrap();
+            if self.recording() != 0 && s.started.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
+                self.recording.store(0, Ordering::Release);
+                s.error = true;
+                s.dirty = true;
+            }
+            if !s.dirty {
+                return None;
+            }
+            s.dirty = false;
+            let bars = [s.clips[0].bars, s.clips[1].bars];
+            let times = std::array::from_fn(|i| {
+                s.clips[i].pcm.len() as f32 / (s.clips[i].rate.max(1) as f32)
+            });
+            (bars, times, self.recording(), s.playing, s.error)
+        };
         Some(Display {
-            bars: std::array::from_fn(|i| s.clips[i].bars()),
-            times: std::array::from_fn(|i| s.clips[i].pcm.len() as f32 / (s.clips[i].rate.max(1) as f32)),
-            recording: self.recording(),
-            playing: s.playing,
-            error: s.error,
+            bars: [bars[0].to_vec(), bars[1].to_vec()],
+            times,
+            recording,
+            playing,
+            error,
         })
     }
+
     pub fn play(&self, slot: u8) {
         if !(1..=2).contains(&slot) {
             return;
@@ -173,6 +248,7 @@ impl Audition {
         });
     }
 }
+
 fn play_clip(clip: Clip, playback: Arc<AtomicU8>) -> Result<(), ()> {
     let device = cpal::default_host().default_output_device().ok_or(())?;
     let supported = device.default_output_config().map_err(|_| ())?;
@@ -181,8 +257,10 @@ fn play_clip(clip: Clip, playback: Arc<AtomicU8>) -> Result<(), ()> {
     let step = f64::from(clip.rate) / f64::from(config.sample_rate);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let failed = tx.clone();
-    let error = move |_| {
-        let _ = failed.try_send(false);
+    let error = move |err: cpal::Error| {
+        if crate::level::is_fatal_stream_error(&err) {
+            let _ = failed.try_send(false);
+        }
     };
     let mut pos = 0.;
     let mut finished = false;
@@ -194,7 +272,7 @@ fn play_clip(clip: Clip, playback: Arc<AtomicU8>) -> Result<(), ()> {
             }
             return 0.;
         }
-        let v = clip.sample(pos);
+        let v = clip.sample_smooth(pos);
         pos += step;
         v
     };
@@ -216,6 +294,11 @@ fn play_clip(clip: Clip, playback: Arc<AtomicU8>) -> Result<(), ()> {
         cpal::SampleFormat::F32 => out!(f32, |x| x),
         cpal::SampleFormat::I16 => out!(i16, |x: f32| (x * 32767.) as i16),
         cpal::SampleFormat::U16 => out!(u16, |x: f32| ((x + 1.) * 32767.5) as u16),
+        cpal::SampleFormat::U8 => out!(u8, |x: f32| ((x + 1.) * 127.5).clamp(0., 255.) as u8),
+        cpal::SampleFormat::I24 => out!(cpal::I24, |x: f32| {
+            cpal::I24::new((x * 8_388_607.).clamp(-8_388_608., 8_388_607.) as i32)
+                .unwrap_or_else(|| cpal::I24::new(0).unwrap())
+        }),
         cpal::SampleFormat::I32 => out!(i32, |x: f32| (x * i32::MAX as f32) as i32),
         _ => return Err(()),
     }
@@ -241,6 +324,7 @@ fn play_clip(clip: Clip, playback: Arc<AtomicU8>) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn manual_and_bounded() {
         let a = Audition::default();
@@ -254,7 +338,11 @@ mod tests {
         let d = a.display().unwrap();
         assert_eq!(d.times[1], 8.);
         assert_eq!(d.bars[1].len(), 80);
+        assert!((d.bars[1][0] - 0.5).abs() < 0.01);
+        assert!((d.bars[1][79] - 0.5).abs() < 0.01);
         assert_eq!(a.slots.lock().unwrap().clips[0].sample(0.5), 0.);
+        assert!(a.slots.lock().unwrap().clips[1].sample_smooth(0.0).abs() < 0.01);
+        assert!((a.slots.lock().unwrap().clips[1].sample_smooth(4000.0) - 0.25).abs() < 0.01);
         a.clear();
         assert_eq!(a.display().unwrap().times, [0.; 2]);
     }
