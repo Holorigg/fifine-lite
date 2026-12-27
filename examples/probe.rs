@@ -29,6 +29,7 @@ fn main() {
                 println!("{} detected, lighting unavailable (B5 {:?})", device.profile.name, device.b5);
                 break;
             }
+            DeviceEvent::Dsp(_, _) => {}
             DeviceEvent::State(state) => {
                 if boom_arm {
                     println!("lighting only");

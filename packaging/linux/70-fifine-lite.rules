@@ -1,2 +1,4 @@
 # Give the active desktop user access to the HID interfaces of supported FIFINE devices.
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3142", ATTRS{idProduct}=="01a8|a009|01a9|02a9|0a80|a010|0a68|0088", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3142", ATTRS{idProduct}=="01a8|a009|01a9|02a9|0a80|a010|0a68|0088|0066|0038", TAG+="uaccess"
+# AM8 interface 4 can be control-only (no hidraw). Grant the active seat USB access.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="3142", ATTR{idProduct}=="a010", TAG+="uaccess"

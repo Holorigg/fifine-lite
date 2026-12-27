@@ -2,12 +2,9 @@
 
 **English** · [Русский](README.ru.md)
 
-A small, fast desktop app for controlling fifine USB microphones and BM88 Pro lighting. It replaces the
-microphone screens of fifine Genie with a single ~17 MB executable that sits in the tray
-and uses no CPU while it is there.
+FIFINE Lite controls FIFINE USB microphones and boom arm lighting from the desktop or system tray. It talks to the device over USB and runs independently of Genie.
 
-It talks to the hardware directly over USB HID. fifine Genie does not have to be
-installed or running.
+[What's new in 0.3.7 and how to check your model](docs/0.3.7.md)
 
 > Unofficial project, not affiliated with or endorsed by fifine.
 
@@ -22,8 +19,8 @@ installed or running.
 - **Mixer** – microphone gain, headphone volume and monitor mix, mute, noise suppression,
   a live voice level meter, voice effects.
 - **Equalizer** – 10 points for the microphone and for the headphone output, the presets
-  from Genie, drag points on the curve or type exact values, import and export in Genie's
-  format.
+  from Genie, drag points on the curve or type exact values, import and export presets for Genie 1 and 2.
+- **Studio** – record two voice clips of up to 8 seconds each for A/B playback and access model-specific controls.
 - **Lighting** – the built-in effects (with your own labels for them), user lighting
   presets, a custom colour for the whole ring or for each LED, and animations: breathing,
   rainbow (with brightness control), gradient, comet, wave, sparkle and a voice-reactive
@@ -48,13 +45,14 @@ Detection (seeing the USB/HID device) and hardware-verified control are tracked 
 | Model | Status | Controls |
 |---|---|---|
 | AM8 Pro (`3142:01A8`) | Verified on hardware | Everything above |
-| AM9 (`3142:A009`) | Unverified on hardware | Mute, noise suppression, voice effects, EQ, lighting (12 built-in effects, BGR) |
+| AM9 (`3142:A009`) | Unverified on hardware | Mute, noise suppression, voice effects, EQ, lighting, direct monitoring and compatible Genie 2 levels |
 | A9 (`3142:02A9`) | Unverified on hardware | Mute, noise suppression, voice effects, pickup pattern, EQ, lighting (11 built-in effects, BGR reversed) |
-| A9 (`3142:01A9`) | Detection alias (unconfirmed revision) | Recognized as an unconfirmed A9 revision ([#5](https://github.com/Holorigg/fifine-lite/issues/5)); compatibility pending owner diagnostics |
+| A9 (`3142:01A9`) | Diagnostics only | [#5](https://github.com/Holorigg/fifine-lite/issues/5) · HID field details and a guided button trace. 02A9 commands are disabled |
 | A8 Plus (`3142:0A80`) | Unverified on hardware | Lighting (custom colours and animations) |
-| AM8 (`3142:A010`) | Beta (owner-reported B5 0.7.4) | RGB only on the verified B5 0.7.4 build, including a voice meter centred below the mute lamp. B5 0.7.3 and unverified builds are detection-only ([#2](https://github.com/Holorigg/fifine-lite/issues/2), [#4](https://github.com/Holorigg/fifine-lite/issues/4)). |
-| AM68 (`3142:0A68`) | Unverified on hardware | Mute, noise suppression (3 levels), gain, headphone volume, monitor mix, EQ, lighting |
+| AM8 (`3142:A010`) | Beta | RGB on B5 0.7.4. Experimental DSP on 0.7.1 and 0.7.3 after a layout check. Linux USB fallback for MI_04 without hidraw |
+| AM68 (`3142:0A68`) | Unverified on hardware | Mixer, EQ, lighting, automatic gain, output routing, reverb |
 | BM88 Pro (`3142:0088`) | Beta (unverified on hardware) | All 36 LEDs: one colour, per-LED colours, breathing, rainbow, gradient |
+| BM66 Pro (`3142:0066`) / BM38 (`3142:0038`) | Experimental | Lighting for 32 and 48 zones respectively |
 
 Unverified and beta models are marked with a **β** next to the model name.
 
@@ -65,10 +63,9 @@ If your device is not detected or behaves unexpectedly, open **Settings → Diag
 compile anything from source:
 
 - Standard diagnostics is read-only and sends no active HID commands or audio capture.
-- **Extended diagnostics** shows what will be checked before running read-only open/status probes.
-- **Copy report** and **Save report** export the same anonymized English-only report (no
-  serial numbers, usernames, computer names, file paths, or raw dumps) that you can attach
-  to a GitHub issue.
+- **Extended diagnostics** checks USB access and reads device status in one click.
+- On A9 01A9, run **Extended diagnostics**, then **Test A9 buttons (15 s)**. Follow the prompts. The report includes the available descriptor and raw HID input bytes. No audio is recorded during the trace.
+- **Copy report** and **Save report** use the same English preview. Review the report before sharing it.
 
 fifine headsets and SC sound cards are not supported.
 
@@ -109,7 +106,7 @@ the checksums of the files.
   you switch back to your microphone. A few seconds after choosing **Built-in** or quitting
   the app, the arm returns to its built-in effect.
 - The voice level meter opens the microphone only while the mixer page is on screen, so
-  Windows shows "microphone in use" only then. The voice-reactive lighting keeps it open
+  Studio also opens the selected microphone during recording. The voice-reactive lighting keeps it open
   for as long as it is selected.
 - **Updates** – checks GitHub Releases at most once per day (can be disabled in Settings).
   Windows installer/portable and Linux portable verify `SHA256SUMS` and update in place;

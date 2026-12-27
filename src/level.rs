@@ -243,6 +243,7 @@ pub fn list_audio_input_names() -> Vec<String> {
 
 #[derive(Clone)]
 pub struct LevelMonitor {
+    pub audition: crate::audition::Audition,
     /// Peak level 0–1 (linear), stored as f32 bits; decays smoothly between buffers.
     peak: Arc<AtomicU32>,
     wanted: Arc<[AtomicBool; 2]>,
@@ -255,6 +256,7 @@ pub struct LevelMonitor {
 impl LevelMonitor {
     pub fn spawn() -> Self {
         let monitor = Self {
+            audition: Default::default(),
             peak: Arc::new(AtomicU32::new(0f32.to_bits())),
             wanted: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
             active: Arc::new(AtomicBool::new(false)),
@@ -310,7 +312,7 @@ impl LevelMonitor {
     }
 
     fn any_wanted(&self) -> bool {
-        self.wanted.iter().any(|w| w.load(Ordering::Relaxed))
+        self.audition.recording() != 0 || self.wanted.iter().any(|w| w.load(Ordering::Relaxed))
     }
 
     fn run(self) {
@@ -395,11 +397,22 @@ impl LevelMonitor {
         let supported = device.default_input_config().map_err(|e| e.to_string())?;
         let config = supported.config();
         let peak = self.peak.clone();
+        let audition = self.audition.clone();
+        let rate = config.sample_rate;
+        let channels = config.channels as usize;
         // Per-buffer peak with a smooth fall-off so the meter does not flicker.
         let mut held = 0f32;
         let mut on_samples = move |samples: &mut dyn Iterator<Item = f32>| {
-            let buffer_peak = samples.fold(0f32, |acc, s| acc.max(s.abs())).min(1.0);
-            held = if buffer_peak >= held { buffer_peak } else { held * 0.85 + buffer_peak * 0.15 };
+            let buffer_peak = if audition.recording() != 0 {
+                audition.push(rate, channels, samples)
+            } else {
+                samples.fold(0f32, |acc, s| acc.max(s.abs())).min(1.0)
+            };
+            held = if buffer_peak >= held {
+                buffer_peak
+            } else {
+                held * 0.85 + buffer_peak * 0.15
+            };
             peak.store(held.to_bits(), Ordering::Relaxed);
         };
         let on_error = move |_| healthy.store(false, Ordering::Relaxed);

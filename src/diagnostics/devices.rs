@@ -200,6 +200,29 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> Vec<ParsedHidCollection> {
                                 } else {
                                     ReportIdInfo::Present(col.report_ids.into_iter().collect())
                                 };
+                                let mut fields = Vec::new();
+                                for (kind, bits) in [
+                                    ("Input", &col.input_bits),
+                                    ("Output", &col.output_bits),
+                                    ("Feature", &col.feature_bits),
+                                ] {
+                                    for (id, count) in bits {
+                                        fields.push(format!("{kind} ID=0x{id:02X} payload_bits={count}"));
+                                    }
+                                }
+                                if collections.is_empty() {
+                                    let hex = bytes
+                                        .iter()
+                                        .take(4096)
+                                        .map(|b| format!("{b:02X}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    fields.push(format!(
+                                        "HID report descriptor (sysfs, {} bytes{}): {hex}",
+                                        bytes.len(),
+                                        if bytes.len() > 4096 { ", first 4096" } else { "" }
+                                    ));
+                                }
                                 collections.push(ParsedHidCollection {
                                     usage_page: col.usage_page,
                                     usage: col.usage,
@@ -208,6 +231,7 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> Vec<ParsedHidCollection> {
                                         output: max_bytes(&col.output_bits),
                                         feature: max_bytes(&col.feature_bits),
                                         report_ids,
+                                        fields,
                                         unit: LengthUnit::BytesPayloadOnly,
                                     },
                                 });
@@ -304,7 +328,7 @@ pub fn collect_hidapi_snapshot(
                             && dev.usage_page() == profile::USAGE_PAGE
                             && dev.usage() == profile::USAGE
                         {
-                            extended_b5 = probe_am8_detailed(&hid);
+                            extended_b5 = probe_am8_detailed(&crate::transport::Transport::Hid(hid));
                         }
                         probe_latency_ms = Some(start.elapsed().as_millis() as u64);
                     }
@@ -375,7 +399,7 @@ pub fn correlate_diagnostics(
         .filter(|dev| !profile::match_product_id(dev.product_id).profile().is_some_and(|p| p.is_boom_arm()))
         .count();
 
-    for sys_dev in system_usb {
+    for mut sys_dev in system_usb {
         let profile_match = profile::match_product_id(sys_dev.product_id);
         let mut manufacturer = sys_dev.manufacturer.clone();
         let mut product = sys_dev.product.clone();
@@ -479,15 +503,37 @@ pub fn correlate_diagnostics(
 
         let single_mic = total_system_mics <= 1;
         let audio_input = match_audio_input(profile_match.profile(), single_mic, audio_inventory);
-        let (status, result_summary, next_step_hint) = classify_device_outcome(
-            profile_match,
-            &hid_diags,
-            &device_exchange,
-            any_connected,
-            audio_input,
-            &system,
-            linux_udev.as_ref(),
-        );
+        let direct = if sys_dev.product_id == 0xa010
+            && system.linux_install_kind.is_some()
+            && !hid_diags.iter().any(|h| h.selection.is_selected())
+        {
+            sys_dev
+                .usb_interfaces
+                .iter_mut()
+                .find(|i| i.interface_number == Some(4) && i.class_label == "HID")
+        } else {
+            None
+        };
+        let (status, result_summary, next_step_hint) = if let Some(iface) = direct {
+            if let Some(rec) = runtime.records.iter().find(|rec| {
+                rec.path_token == sys_dev.group_token && rec.product_id == 0xa010 && rec.interface_number == 4
+            }) {
+                merge_runtime_exchange(&mut device_exchange, rec);
+                iface.usbfs_open = rec.open;
+                any_connected |= rec.connected;
+            }
+            classify_usb_control(iface, &device_exchange, any_connected)
+        } else {
+            classify_device_outcome(
+                profile_match,
+                &hid_diags,
+                &device_exchange,
+                any_connected,
+                audio_input,
+                &system,
+                linux_udev.as_ref(),
+            )
+        };
 
         devices.push(UsbDeviceDiagnostic {
             temp_index: devices.len() + 1,
@@ -722,6 +768,12 @@ fn classify_device_outcome(
         );
     }
 
+    if matches!(profile_match, ProfileMatch::Alias(_)) {
+        return (DeviceStatusKind::FilteredOut,
+            "A9 01A9 is an unconfirmed revision. The 02A9 control protocol is disabled.".into(),
+            Some("Extended diagnostics > Test A9 buttons.".into()));
+    }
+
     let selected: Vec<&HidInterfaceDiagnostic> = hid_interfaces
         .iter()
         .filter(|h| h.selection.is_selected())
@@ -811,37 +863,8 @@ fn classify_device_outcome(
         );
     }
 
-    // Check AM8 B5 firmware outcomes.
-    match exchange.b5 {
-        B5ProbeOutcome::UnsupportedVersion { version: [a, b, c], .. } => {
-            return (
-                DeviceStatusKind::FirmwareLimitation,
-                format!("detected, RGB unavailable on firmware B5 {a}.{b}.{c}"),
-                Some("AM8 B5 0.7.3 does not support RGB control in Lite. Audio use is unaffected.".to_owned()),
-            );
-        }
-        B5ProbeOutcome::UnverifiedBuild { version: [a, b, c], .. } => {
-            return (
-                DeviceStatusKind::FirmwareLimitation,
-                format!("detected, unverified AM8 firmware build B5 {a}.{b}.{c}; RGB disabled"),
-                Some("Run Extended Diagnostics and share the report so this B5 build can be reviewed.".to_owned()),
-            );
-        }
-        B5ProbeOutcome::SetReportFailed { .. }
-        | B5ProbeOutcome::GetReportFailed { .. }
-        | B5ProbeOutcome::Timeout
-        | B5ProbeOutcome::ShortResponse { .. }
-        | B5ProbeOutcome::StaleOrUnexpectedResponse { .. } => {
-            return (
-                DeviceStatusKind::ExchangeError,
-                format!(
-                    "control interface opened, but AM8 B5 check failed ({})",
-                    exchange.b5.format_english(false)
-                ),
-                Some("Close FIFINE Genie if running and click Retry connection to repeat the B5 check.".to_owned()),
-            );
-        }
-        B5ProbeOutcome::Verified { .. } | B5ProbeOutcome::NotTested => {}
+    if let Some(status) = b5_status(exchange, any_connected) {
+        return status;
     }
 
     if let Some(err) = exchange.error {
@@ -877,4 +900,120 @@ fn classify_device_outcome(
         ProfileMatch::Unknown => "detected".to_owned(),
     };
     (DeviceStatusKind::Detected, summary, None)
+}
+
+type Status = (DeviceStatusKind, String, Option<String>);
+
+fn b5_status(exchange: &ExchangeDiagnostic, connected: bool) -> Option<Status> {
+    match exchange.b5 {
+        B5ProbeOutcome::UnsupportedVersion { version: [a, b, c], .. } => {
+            return Some((
+                DeviceStatusKind::FirmwareLimitation,
+                format!("detected, RGB unavailable on firmware B5 {a}.{b}.{c}"),
+                Some(
+                    if connected {
+                        "Use Studio to check the DSP layout. Audio use is unaffected."
+                    } else {
+                        "Audio use is unaffected. Share Extended Diagnostics to identify this build."
+                    }
+                    .to_owned(),
+                ),
+            ));
+        }
+        B5ProbeOutcome::UnverifiedBuild { .. } if exchange.b5.lighting_allowed() => {}
+        B5ProbeOutcome::UnverifiedBuild { version: [a, b, c], .. } => {
+            return Some((
+                DeviceStatusKind::FirmwareLimitation,
+                format!("detected, unverified AM8 firmware build B5 {a}.{b}.{c}; RGB disabled"),
+                Some("Run Extended Diagnostics and share the report so this B5 build can be reviewed.".to_owned()),
+            ));
+        }
+        B5ProbeOutcome::SetReportFailed { .. }
+        | B5ProbeOutcome::GetReportFailed { .. }
+        | B5ProbeOutcome::Timeout
+        | B5ProbeOutcome::ShortResponse { .. }
+        | B5ProbeOutcome::StaleOrUnexpectedResponse { .. } => {
+            return Some((
+                DeviceStatusKind::ExchangeError,
+                format!(
+                    "control interface opened, but AM8 B5 check failed ({})",
+                    exchange.b5.format_english(false)
+                ),
+                Some("Close FIFINE Genie if running and click Retry connection to repeat the B5 check.".to_owned()),
+            ));
+        }
+        B5ProbeOutcome::Verified { .. } | B5ProbeOutcome::NotTested => {}
+    }
+    None
+}
+
+fn classify_usb_control(iface: &UsbInterfaceSummary, exchange: &ExchangeDiagnostic, connected: bool) -> Status {
+    use super::AccessCheckResult;
+    use DeviceStatusKind::*;
+    let advice = "Install the current 70-fifine-lite.rules including its USB device rule for 3142:A010, reload udev rules and reconnect the mic. Do not run Lite as root.";
+    let missing = "AM8 MI_04 has no usable vendor hidraw node. MI_03 consumer controls cannot identify B5.";
+    match iface.usbfs_open {
+        OpenOutcome::Success => {
+            if let Some(status) = b5_status(exchange, connected) {
+                return status;
+            }
+            if connected {
+                return (
+                    Connected,
+                    "AM8 control active via USB control transfers on MI_04 (usbfs).".into(),
+                    None,
+                );
+            }
+        }
+        OpenOutcome::Failed {
+            category: IoErrorCategory::Busy,
+            ..
+        } => {
+            return (
+                DeviceBusy,
+                "AM8 USB interface 4 is busy.".into(),
+                Some("Close other AM8 control applications and retry.".into()),
+            );
+        }
+        OpenOutcome::Failed {
+            category: IoErrorCategory::AccessDenied,
+            ..
+        } => {
+            return (
+                AccessDenied,
+                format!("{missing} USB device access denied."),
+                Some(advice.into()),
+            );
+        }
+        OpenOutcome::Failed { .. } => {
+            return (
+                OpenError,
+                format!("{missing} USB open, claim or descriptor check failed."),
+                Some("Reconnect the mic, retry and share Extended Diagnostics.".into()),
+            );
+        }
+        _ => {}
+    }
+    if iface.endpoints == Some(0) && matches!(iface.driver_label.as_deref(), None | Some("usbfs")) {
+        if matches!(iface.usbfs.map(|a| a.user_rw), Some(AccessCheckResult::Denied { .. })) {
+            return (
+                AccessDenied,
+                format!("{missing} USB device access denied."),
+                Some(advice.into()),
+            );
+        }
+        return (
+            ControlNodeMissing,
+            format!("{missing} Interface 4 is control-only (zero endpoints)."),
+            Some(
+                "Select AM8 and retry to test direct USB access. Check USB device permissions separately from hidraw."
+                    .into(),
+            ),
+        );
+    }
+    (
+        ControlNodeMissing,
+        missing.into(),
+        Some("Check the driver and hidraw node for interface 4 and share Extended Diagnostics.".into()),
+    )
 }

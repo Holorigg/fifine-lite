@@ -21,7 +21,7 @@ impl TryFrom<GeniePoint> for EqPoint {
             || !(-12.0..=12.0).contains(&value.y)
             || !value.q.is_finite()
             || !(0.5..=10.0).contains(&value.q)
-            || value.filter_type > 6
+            || !crate::genie2::supported(value.filter_type)
         {
             return Err("EQ point outside AM8 Pro range");
         }
@@ -112,6 +112,9 @@ impl Presets {
 }
 
 pub fn import_genie_json(text: &str) -> Result<Vec<EqPoint>, String> {
+    if text.trim_start().starts_with('{') {
+        return crate::genie2::Preset::parse(text)?.points();
+    }
     let bad_file = || tr("This is not an equalizer file", "Это не файл эквалайзера").to_owned();
     let data: Vec<GeniePoint> = serde_json::from_str(text).map_err(|_| bad_file())?;
     if data.len() > 10 {
@@ -131,9 +134,9 @@ pub fn export_genie_json(points: &[EqPoint]) -> Result<String, String> {
     serde_json::to_string_pretty(&data).map_err(|e| e.to_string())
 }
 
-// Genie's 44.1 kHz RBJ biquad response, used only to draw the curve.
+// Genie 2's 48 kHz RBJ biquad response, used only to draw the curve.
 fn band_response_db(point: &EqPoint, frequency_hz: f64) -> f64 {
-    let w0 = 2.0 * std::f64::consts::PI * point.frequency_hz as f64 / 44_100.0;
+    let w0 = 2.0 * std::f64::consts::PI * point.frequency_hz as f64 / 48_000.0;
     let cos = w0.cos();
     let alpha = w0.sin() / (2.0 * point.q as f64);
     let a = 10f64.powf(point.gain_db as f64 / 40.0);
@@ -181,7 +184,7 @@ fn band_response_db(point: &EqPoint, frequency_hz: f64) -> f64 {
             1.0 - alpha / a,
         ),
     };
-    let w = 2.0 * std::f64::consts::PI * frequency_hz / 44_100.0;
+    let w = 2.0 * std::f64::consts::PI * frequency_hz / 48_000.0;
     let re_b = b0 + b1 * w.cos() + b2 * (2.0 * w).cos();
     let im_b = -b1 * w.sin() - b2 * (2.0 * w).sin();
     let re_a = a0 + a1 * w.cos() + a2 * (2.0 * w).cos();

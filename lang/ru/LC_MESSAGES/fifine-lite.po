@@ -520,3 +520,93 @@ msgstr "ЧЕГО ПРОГРАММА НЕ СДЕЛАЕТ"
 
 msgid "Run extended check"
 msgstr "Запустить проверку"
+
+msgid "Stop"
+msgstr "Стоп"
+
+msgid "Record"
+msgstr "Запись"
+
+msgid "Play"
+msgstr "Слушать"
+
+msgid "Studio"
+msgstr "Студия"
+
+msgid "Working…"
+msgstr "Подождите…"
+
+msgid "Read DSP"
+msgstr "Читать DSP"
+
+msgid "Restore"
+msgstr "Вернуть"
+
+msgid "Apply"
+msgstr "Применить"
+
+msgid "Read DSP to load settings."
+msgstr "Нажмите «Читать DSP» для загрузки настроек."
+
+msgid "Digital gain"
+msgstr "Усиление"
+
+msgid "Gate threshold"
+msgstr "Порог гейта"
+
+msgid "Headphone gain"
+msgstr "Наушники"
+
+msgid "DSP mute"
+msgstr "Без звука"
+
+msgid "Noise gate"
+msgstr "Гейт"
+
+msgid "Mono headphones"
+msgstr "Моно в наушниках"
+
+msgid "EQ changes apply immediately. Restore resets this session."
+msgstr "EQ меняется сразу. «Вернуть» отменяет изменения с начала сеанса."
+
+msgid "AM68 · AUDIO CONTROLS"
+msgstr "AM68 · ЗВУК"
+
+msgid "Automatic gain"
+msgstr "Автоусиление"
+
+msgid "Mute monitor"
+msgstr "Без мониторинга"
+
+msgid "Mic output"
+msgstr "Выход микрофона"
+
+msgid "PC output"
+msgstr "Выход ПК"
+
+msgid "Reverb"
+msgstr "Реверберация"
+
+msgid "Reverb requires the original voice."
+msgstr "Реверберация доступна с исходным голосом."
+
+msgid "Direct monitoring"
+msgstr "Прямой мониторинг"
+
+msgid "Listen through the headphone output on the microphone."
+msgstr "Прослушивание через разъём наушников на микрофоне."
+
+msgid "VOICE COMPARISON"
+msgstr "СРАВНЕНИЕ ГОЛОСА"
+
+msgid "Clear clips"
+msgstr "Очистить"
+
+msgid "Record up to 8 s per clip."
+msgstr "До 8 секунд на запись."
+
+msgid "Check the selected audio input and default playback device."
+msgstr "Проверьте выбранный вход и устройство вывода по умолчанию."
+
+msgid "Uses the input selected in Settings and your default playback device."
+msgstr "Используются вход из настроек и устройство вывода по умолчанию."

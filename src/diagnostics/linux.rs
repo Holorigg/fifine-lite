@@ -213,12 +213,24 @@ pub fn inspect_sysfs_usb_tree(
                 dev_root,
                 access_checker,
             );
-            let has_hid_child = !found_hids.is_empty() || class_code == Some(0x03);
+            let has_hid_child = !found_hids.is_empty();
+            let endpoints = read_hex_u16(&iface_dir.join("bNumEndpoints"));
+            let usbfs = if product_id == 0xa010 && iface_num == Some(4) && class_code == Some(3) {
+                let read_num = |key: &str| read_trimmed(&dev_dir.join(key))?.parse::<u16>().ok();
+                read_num("busnum")
+                    .zip(read_num("devnum"))
+                    .map(|(bus, addr)| access_checker(&dev_root.join(format!("bus/usb/{bus:03}/{addr:03}"))))
+            } else {
+                None
+            };
             usb_interfaces.push(UsbInterfaceSummary {
                 interface_number: iface_num,
                 class_label,
                 driver_label,
                 has_hid_child,
+                endpoints,
+                usbfs,
+                usbfs_open: crate::device::OpenOutcome::NotTested,
             });
             hid_interfaces.extend(found_hids);
         }
@@ -372,6 +384,7 @@ pub fn inspect_udev_rules(
                 known_rule_name: is_known_pkg.then_some(PACKAGE_UDEV_RULE_NAME),
                 matches_vendor: analysis.matches_vendor,
                 covers_detected_pids: analysis.covers_detected_pids,
+                am8_usb_uaccess: analysis.am8_usb_uaccess,
                 grants_uaccess: analysis.grants_uaccess,
                 grants_mode_or_group: analysis.grants_mode_or_group,
                 shadows_package_rule: shadows,
@@ -428,11 +441,13 @@ pub fn default_linux_access_hint(install_kind: LinuxInstallKind, shadowed_by_etc
 struct RuleAnalysis {
     matches_vendor: bool,
     covers_detected_pids: bool,
+    am8_usb_uaccess: bool,
     grants_uaccess: bool,
     grants_mode_or_group: bool,
 }
 
 fn analyze_udev_rule_content(content: &str, detected_pids: &[u16]) -> RuleAnalysis {
+    let mut am8_usb_uaccess = false;
     let mut matches_vendor = false;
     let mut grants_uaccess = false;
     let mut grants_mode_or_group = false;
@@ -453,6 +468,12 @@ fn analyze_udev_rule_content(content: &str, detected_pids: &[u16]) -> RuleAnalys
         matches_vendor = true;
         if lower.contains("tag+=\"uaccess\"") || lower.contains("tag+='uaccess'") {
             grants_uaccess = true;
+            if lower.contains("subsystem==\"usb\"")
+                && lower.contains("usb_device")
+                && extract_attr_value(&lower, "idproduct").is_some_and(|p| p.split('|').any(|v| v == "a010"))
+            {
+                am8_usb_uaccess = true;
+            }
         }
         if lower.contains("mode=\"0666\"")
             || lower.contains("mode:=\"0666\"")
@@ -490,6 +511,7 @@ fn analyze_udev_rule_content(content: &str, detected_pids: &[u16]) -> RuleAnalys
     };
 
     RuleAnalysis {
+        am8_usb_uaccess,
         matches_vendor,
         covers_detected_pids,
         grants_uaccess,

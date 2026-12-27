@@ -7,10 +7,11 @@ use crate::level::{Consumer, LevelMonitor};
 use crate::light::{Frame, LightMode, clock};
 use crate::profile::{self, Profile, ProfileMatch, USAGE, USAGE_PAGE, VENDOR_ID};
 use crate::protocol::{
-    DeviceState, EqChannel, EqPoint, PATTERN_CUSTOM, QUERY_REPORT, Setting, boom_arm_reports,
-    eq_report, frame_report_with_format, parse_input_report, reset_report, setting_report,
+    DeviceState, EqChannel, EqPoint, PATTERN_CUSTOM, QUERY_REPORT, Setting, arm_reports, eq_report,
+    frame_report_with_format, parse_input_report, reset_report, setting_report,
 };
-use hidapi::{HidApi, HidDevice};
+use crate::transport::Transport;
+use hidapi::HidApi;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -33,13 +34,14 @@ pub struct DeviceInfo {
 pub enum WriteCommand {
     /// Control this device from now on.
     Select(String),
+    Dsp(String, crate::dsp::Action),
     Setting(Setting, u8),
-    Eq(EqChannel, Vec<EqPoint>),
+    Eq(String, EqChannel, Vec<EqPoint>),
     /// Custom lighting. `Some` shows the mode (frames keep streaming where the microphone
     /// needs them), `None` stops sending frames.
     Light(Option<LightMode>),
-    /// Lighting for BM88 Pro units, independent of the selected device.
-    BoomArmLight(Option<LightMode>),
+    /// Lighting per boom arm model, independent of the selected device.
+    BoomArmLight(&'static str, Option<LightMode>),
     Reset,
     /// Triggers an immediate device rescan without dropping the current connection.
     Rescan,
@@ -78,6 +80,7 @@ pub enum DeviceEvent {
     /// The selected AM8 revision was detected but cannot be controlled.
     Unsupported(DeviceInfo),
     State(DeviceState),
+    Dsp(String, Result<crate::dsp::View, String>),
     /// The controlled device is unplugged or stopped answering.
     Disconnected(Problem),
     /// A command was refused; the connection itself is fine.
@@ -217,7 +220,7 @@ impl B5ProbeOutcome {
     }
 
     pub fn lighting_allowed(self) -> bool {
-        matches!(self, B5ProbeOutcome::Verified { .. })
+        matches!(self.version(), Some([0, 7, 4]))
     }
 
     pub fn format_english(self, include_build_bytes: bool) -> String {
@@ -249,7 +252,7 @@ impl B5ProbeOutcome {
             B5ProbeOutcome::UnverifiedBuild { version: [a, b, c], build } => {
                 if include_build_bytes {
                     format!(
-                        "B5 {a}.{b}.{c} (unverified build, build {})",
+                        "B5 {a}.{b}.{c} (unverified build {})",
                         format_build(build)
                     )
                 } else {
@@ -277,6 +280,7 @@ impl B5ProbeOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
     UnknownProductId,
+    UnconfirmedRevision,
     ConsumerControls,
     NonVendorUsagePage,
     BoomArmWrongUsage,
@@ -290,12 +294,13 @@ pub enum SkipReason {
 impl SkipReason {
     pub fn as_english(self) -> String {
         match self {
+            SkipReason::UnconfirmedRevision => "unconfirmed revision, diagnostics only".to_owned(),
             SkipReason::UnknownProductId => "unknown product ID".to_owned(),
             SkipReason::ConsumerControls => "consumer controls".to_owned(),
             SkipReason::NonVendorUsagePage => "non-vendor usage page".to_owned(),
-            SkipReason::BoomArmWrongUsage => "BM88 Pro expects usage 000C:0001".to_owned(),
+            SkipReason::BoomArmWrongUsage => "Boom arm expects usage 000C:0001".to_owned(),
             SkipReason::BoomArmUnexpectedInterface { found, expected } => {
-                format!("BM88 Pro expects interface {expected}, found {found}")
+                format!("Boom arm expects interface {expected}, found {found}")
             }
             SkipReason::Am8RequiresExactUsage => "AM8 expects usage FF00:55AA".to_owned(),
             SkipReason::Am8UnexpectedInterface { found, expected } => {
@@ -368,14 +373,17 @@ pub fn evaluate_candidates(
             let Some(profile) = profile_match.profile() else {
                 return (profile_match, SelectionDecision::Skipped(SkipReason::UnknownProductId));
             };
-            let decision = if profile.is_boom_arm() {
+            let decision = if !profile_match.is_confirmed_revision() {
+                SelectionDecision::Skipped(SkipReason::UnconfirmedRevision)
+            } else if profile.is_boom_arm() {
                 if candidate.usage_page == 0x000c && candidate.usage == 0x0001 {
-                    if candidate.interface_number == 1 {
+                    let preferred = if profile.product_id == 0x0088 { 1 } else { 0 };
+                    if candidate.interface_number == preferred {
                         SelectionDecision::Exact
                     } else {
                         SelectionDecision::FallbackUnexpectedInterface {
                             found: candidate.interface_number,
-                            expected: 1,
+                            expected: preferred,
                         }
                     }
                 } else {
@@ -573,6 +581,8 @@ enum Failure {
 }
 
 struct Found {
+    #[cfg(target_os = "linux")]
+    usb: Option<crate::am8_usb::Candidate>,
     info: DeviceInfo,
     path: CString,
     path_token: u64,
@@ -582,9 +592,19 @@ struct Found {
     usage: u16,
 }
 
+impl Found {
+    fn connect(&self, api: &HidApi) -> hidapi::HidResult<Transport> {
+        #[cfg(target_os = "linux")]
+        if let Some(unit) = &self.usb {
+            return Ok(Transport::Usb(crate::am8_usb::Control::open(unit)?));
+        }
+        api.open_path(&self.path).map(Transport::Hid)
+    }
+}
+
 struct Open {
     info: DeviceInfo,
-    hid: HidDevice,
+    hid: Transport,
     path_token: u64,
 }
 
@@ -597,7 +617,7 @@ pub fn parse_b5_response(report: &[u8]) -> B5ProbeOutcome {
     if data.len() < 19 {
         return B5ProbeOutcome::ShortResponse { len: data.len() };
     }
-    if data.len() != 256
+    if data.len() > 256
         || !data.starts_with(&[0xa5, 0x5a, 0, 14, 0x42])
         || data[14..19] != [2, b'B', b'5', 1, 0x16]
     {
@@ -607,7 +627,7 @@ pub fn parse_b5_response(report: &[u8]) -> B5ProbeOutcome {
     let build = [data[8], data[9], data[10], data[11], data[12], data[13]];
     if version == [0, 7, 4] && build == [2, 43, 2, 2, 23, 2] {
         B5ProbeOutcome::Verified { version, build }
-    } else if version == [0, 7, 3] {
+    } else if matches!(version, [0, 7, 1 | 3]) {
         B5ProbeOutcome::UnsupportedVersion { version, build }
     } else {
         B5ProbeOutcome::UnverifiedBuild { version, build }
@@ -627,7 +647,7 @@ fn am8_lighting(report: &[u8]) -> bool {
 
 const AM8_PROBE_BUDGET: Duration = Duration::from_millis(450);
 
-pub fn probe_am8_detailed(hid: &HidDevice) -> B5ProbeOutcome {
+pub(crate) fn probe_am8_detailed(hid: &Transport) -> B5ProbeOutcome {
     // SET_REPORT followed by GET_REPORT (with bounded interrupt-IN fallback) on the same
     // handle. Strictly read-only: no firmware writes, no settings mutated.
     let mut query = [0; 257];
@@ -739,7 +759,7 @@ fn scan(api: &mut Option<HidApi>) -> Vec<Found> {
 
     let mut devices = Vec::new();
     for (device, (profile_match, decision)) in raw_devices.into_iter().zip(evaluations) {
-        if !decision.is_selected() {
+        if !decision.is_selected() || !profile_match.is_confirmed_revision() {
             continue;
         }
         let Some(profile) = profile_match.profile() else {
@@ -758,6 +778,8 @@ fn scan(api: &mut Option<HidApi>) -> Vec<Found> {
             b5_outcome: B5ProbeOutcome::NotTested,
         };
         devices.push(Found {
+            #[cfg(target_os = "linux")]
+            usb: None,
             info,
             path,
             path_token,
@@ -767,11 +789,48 @@ fn scan(api: &mut Option<HidApi>) -> Vec<Found> {
             usage: device.usage(),
         });
     }
+    #[cfg(target_os = "linux")]
+    if let Some(profile) = profile::by_id("am8") {
+        for unit in crate::am8_usb::discover() {
+            // Prefer a usable vendor hidraw collection on the same physical device.
+            let parent = std::path::Path::new("/sys/bus/usb/devices")
+                .join(&unit.name)
+                .canonicalize()
+                .ok();
+            if devices.iter().filter(|d| d.product_id == 0xa010).any(|d| {
+                let path = d.path.to_string_lossy();
+                std::path::Path::new(&*path)
+                    .file_name()
+                    .and_then(|node| std::path::Path::new("/sys/class/hidraw").join(node).canonicalize().ok())
+                    .is_some_and(|p| parent.as_ref().is_some_and(|dir| p.starts_with(dir)))
+            }) {
+                continue;
+            }
+            let key = format!("am8|usbfs|{}|{}", unit.name, unit.node.display());
+            devices.push(Found {
+                info: DeviceInfo {
+                    key,
+                    product_id: 0xa010,
+                    profile,
+                    supported: true,
+                    b5: None,
+                    b5_outcome: B5ProbeOutcome::NotTested,
+                },
+                path_token: opaque_path_token(&unit.name),
+                path: CString::default(),
+                usb: Some(unit),
+                product_id: 0xa010,
+                interface_number: 4,
+                usage_page: USAGE_PAGE,
+                usage: USAGE,
+            });
+        }
+    }
     devices.sort_by_key(|device| (!device.info.supported, device.info.profile.is_boom_arm()));
     devices
 }
 
-fn write(device: &HidDevice, bytes: &[u8], stage: ExchangeStage) -> Result<(), Failure> {
+fn write(device: &Transport, bytes: &[u8], stage: ExchangeStage) -> Result<(), Failure> {
     #[cfg(target_os = "linux")]
     let report;
     #[cfg(target_os = "linux")]
@@ -812,8 +871,8 @@ fn padded_mic_report(bytes: &[u8]) -> [u8; 257] {
     report
 }
 
-fn write_boom_arm(device: &HidDevice, frame: &Frame) -> Result<(), Failure> {
-    for report in boom_arm_reports(frame) {
+fn write_boom_arm(device: &Transport, frame: &Frame, leds: usize) -> Result<(), Failure> {
+    for report in arm_reports(frame, leds) {
         match device.write(&report) {
             Ok(written) if written == report.len() => {}
             Ok(written) => {
@@ -853,7 +912,7 @@ fn refresh_background_arms(
         {
             continue;
         }
-        if let Ok(hid) = api.open_path(&found.path) {
+        if let Ok(hid) = found.connect(api) {
             update_runtime_record(found, |record| {
                 record.open = OpenOutcome::Success;
                 record.connected = true;
@@ -867,9 +926,15 @@ fn write_setting(open: &Open, setting: Setting, value: u8) -> Result<(), Failure
     let profile = open.info.profile;
     let codes = &profile.codes;
     let invalid = || Failure::Rejected(Problem::InvalidValue);
+    if profile.id == "am68" && let Some(packet) = crate::protocol::am68_extra(setting, value) {
+        return write(&open.hid, &packet, ExchangeStage::CommandWrite);
+    }
     let code = setting.code(codes).ok_or_else(invalid)?;
     let allowed = match setting {
+        Setting::HeadphoneVolume if profile.id == "am68" => value <= 33,
         Setting::InputVolume | Setting::HeadphoneVolume => value <= profile.volume_max,
+        Setting::Realtime => matches!(profile.id, "am9" | "a9") && value <= 1,
+        Setting::AutoGain | Setting::MonitorMute | Setting::Reverb | Setting::RouteMic | Setting::RoutePc => false,
         Setting::MonitorMix => value <= profile.mix_max,
         Setting::LightPattern => {
             (1..=profile.patterns).contains(&value) || (profile.holds_custom_light && value == PATTERN_CUSTOM)
@@ -892,7 +957,7 @@ fn write_setting(open: &Open, setting: Setting, value: u8) -> Result<(), Failure
         write(&open.hid, &setting_report(mode_code, mode), ExchangeStage::CommandWrite)?;
     }
     write(&open.hid, &setting_report(code, value), ExchangeStage::CommandWrite)?;
-    if let (Setting::Voice, Some(realtime)) = (setting, codes.realtime) {
+    if let ("am8pro", Setting::Voice, Some(realtime)) = (profile.id, setting, codes.realtime) {
         thread::sleep(Duration::from_millis(100));
         write(&open.hid, &setting_report(realtime, 1), ExchangeStage::CommandWrite)?;
     }
@@ -1011,10 +1076,12 @@ pub fn spawn_device(
         let mut api: Option<HidApi> = None;
         let mut present: Vec<Found> = Vec::new();
         let mut open: Option<Open> = None;
+        let mut dsp = crate::dsp::Controller::default();
+        let mut dsp_interface = false;
         // The device the user picked; the first one found is used otherwise.
         let mut wanted: Option<String> = None;
         let mut light: Option<LightMode> = None;
-        let mut arm_light: Option<LightMode> = None;
+        let mut arm_lights = std::collections::BTreeMap::<&'static str, LightMode>::new();
         let mut background_arms: Vec<Open> = Vec::new();
         let mut next_arm_frame = Instant::now();
         let mut unsupported_key: Option<String> = None;
@@ -1045,7 +1112,7 @@ pub fn spawn_device(
             if frame_interval.is_some() {
                 wake = wake.min(next_frame);
             }
-            if arm_light.is_some()
+            if !arm_lights.is_empty()
                 && (!background_arms.is_empty() || open.as_ref().is_some_and(|device| device.info.profile.is_boom_arm()))
             {
                 wake = wake.min(next_arm_frame);
@@ -1072,11 +1139,14 @@ pub fn spawn_device(
                         custom_held = false;
                     }
                 }
-                Some(WriteCommand::BoomArmLight(mode)) => {
-                    arm_started = arm_light.is_none() && mode.is_some();
-                    arm_light = *mode;
+                Some(WriteCommand::BoomArmLight(id, mode)) => {
+                    if let Some(new_mode) = mode {
+                        arm_started = arm_lights.insert(*id, *new_mode).is_none();
+                    } else {
+                        arm_lights.remove(*id);
+                    }
                     next_arm_frame = next_arm_frame.min(Instant::now() + ARM_FRAME);
-                    if arm_light.is_none() {
+                    if arm_lights.is_empty() {
                         background_arms.clear();
                     }
                 }
@@ -1089,7 +1159,7 @@ pub fn spawn_device(
                     wanted = Some(key.clone());
                     if open.as_ref().is_some_and(|open| &open.info.key != key) {
                         if let Some(previous) = open.take() {
-                            if previous.info.profile.is_boom_arm() && arm_light.is_some() {
+                            if previous.info.profile.is_boom_arm() && !arm_lights.is_empty() {
                                 background_arms.push(previous);
                             }
                         }
@@ -1234,8 +1304,10 @@ pub fn spawn_device(
                     (Some(found), Some(api)) => match background_arms
                         .iter()
                         .position(|arm| arm.info.key == found.info.key)
-                        .map_or_else(|| api.open_path(&found.path), |index| Ok(background_arms.swap_remove(index).hid))
-                    {
+                        .map_or_else(
+                            || found.connect(api),
+                            |index| Ok(background_arms.swap_remove(index).hid),
+                        ) {
                         Ok(hid) => {
                             let mut info = found.info.clone();
                             let mut b5_outcome = B5ProbeOutcome::NotTested;
@@ -1243,7 +1315,8 @@ pub fn spawn_device(
                                 b5_outcome = probe_am8_detailed(&hid);
                                 info.b5 = b5_outcome.version();
                                 info.b5_outcome = b5_outcome;
-                                info.supported = b5_outcome.lighting_allowed();
+                                info.supported = b5_outcome.lighting_allowed()
+                                    || (found.interface_number == 4 && b5_outcome.version().is_some());
                                 update_runtime_record(found, |record| {
                                     record.open = OpenOutcome::Success;
                                     record.b5 = b5_outcome;
@@ -1276,6 +1349,11 @@ pub fn spawn_device(
                                     record.last_exchange = LastExchangeRecord::default();
                                 });
                             }
+                            dsp = crate::dsp::Controller::default();
+                            dsp_interface = info.profile.is_am8()
+                                && found.interface_number == 4
+                                && found.usage_page == USAGE_PAGE
+                                && found.usage == USAGE;
                             emit(DeviceEvent::Connected(info.clone()));
                             open = Some(Open { info, hid, path_token: found.path_token });
                             if found.info.profile.is_boom_arm() || found.info.profile.is_am8() {
@@ -1290,6 +1368,7 @@ pub fn spawn_device(
                             let (category, os_code) = classify_hid_error(&error);
                             update_runtime_record(found, |record| {
                                 record.open = OpenOutcome::Failed { category, os_code };
+                                record.b5 = B5ProbeOutcome::NotTested;
                                 record.connected = false;
                                 record.last_exchange = LastExchangeRecord {
                                     stage: ExchangeStage::Open,
@@ -1299,6 +1378,10 @@ pub fn spawn_device(
                                     os_code,
                                 };
                             });
+                            if found.info.profile.is_am8() {
+                                am8_retry_after =
+                                    Some((found.info.key.clone(), Instant::now() + AM8_TRANSIENT_BACKOFF));
+                            }
                             if !missing_reported {
                                 missing_reported = true;
                                 emit(DeviceEvent::Disconnected(Problem::CannotOpen(error.to_string())));
@@ -1313,17 +1396,28 @@ pub fn spawn_device(
                     }
                 }
             }
-            if let Some(mode) = arm_light {
+            if !arm_lights.is_empty() {
                 if let Some(api) = api.as_ref().filter(|_| rescanned || arm_started) {
                     refresh_background_arms(&mut background_arms, api, &present, open.as_ref());
                 }
                 let active_arm = open.as_ref().filter(|device| device.info.profile.is_boom_arm());
                 let now = Instant::now();
                 if now >= next_arm_frame {
-                    next_arm_frame = now + if mode.animated() { ARM_FRAME } else { ARM_KEEP_ALIVE };
-                    let frame = mode.frame(clock(), 0.0, profile::BM88_PRO_LEDS);
-                    background_arms.retain(|arm| write_boom_arm(&arm.hid, &frame).is_ok());
-                    if active_arm.is_some_and(|arm| write_boom_arm(&arm.hid, &frame).is_err()) {
+                    next_arm_frame = now
+                        + if arm_lights.values().any(|m| m.animated()) {
+                            ARM_FRAME
+                        } else {
+                            ARM_KEEP_ALIVE
+                        };
+                    let render = |arm: &Open| {
+                        let p = arm.info.profile;
+                        arm_lights.get(p.id).is_none_or(|mode| {
+                            let frame = mode.frame(clock(), 0.0, p.leds);
+                            write_boom_arm(&arm.hid, &frame, p.leds).is_ok()
+                        })
+                    };
+                    background_arms.retain(render);
+                    if active_arm.is_some_and(|arm| !render(arm)) {
                         if let Some(closed) = open.take() {
                             update_runtime_open_record(&closed, |record| {
                                 record.connected = false;
@@ -1343,6 +1437,9 @@ pub fn spawn_device(
                 }
             }
             let Some(device) = &open else {
+                if let Some(WriteCommand::Dsp(key, _)) = &command {
+                    emit(DeviceEvent::Dsp(key.clone(), Err("AM8 disconnected.".into())));
+                }
                 level.set_target(None, false);
                 if matches!(command, Some(WriteCommand::Quit(_))) {
                     break;
@@ -1360,7 +1457,10 @@ pub fn spawn_device(
             );
 
             let mut show_frame = |frame: &Frame| -> Result<(), Failure> {
-                if profile.leds == 0 || profile.is_boom_arm() {
+                if profile.leds == 0
+                    || profile.is_boom_arm()
+                    || (profile.is_am8() && !device.info.b5_outcome.lighting_allowed())
+                {
                     return Ok(());
                 }
                 let packet = frame_report_with_format(
@@ -1405,7 +1505,22 @@ pub fn spawn_device(
                     None => Ok(()),
                 },
                 Some(WriteCommand::Setting(setting, value)) => write_setting(device, setting, value),
-                Some(WriteCommand::Eq(channel, points)) => match eq_report(channel, &points) {
+                Some(WriteCommand::Dsp(key, action)) => {
+                    let result = if key == device.info.key && dsp_interface {
+                        dsp.run(&device.hid, action)
+                    } else {
+                        Err("Select the original AM8 on MI_04 and read DSP again.".into())
+                    };
+                    emit(DeviceEvent::Dsp(key, result));
+                    Ok(())
+                }
+                Some(WriteCommand::Eq(key, _, _)) if key != device.info.key => Ok(()),
+                Some(WriteCommand::Eq(_, channel, points)) if dsp_interface => {
+                    let result = dsp.run(&device.hid, crate::dsp::Action::Equalizer(channel, points));
+                    emit(DeviceEvent::Dsp(device.info.key.clone(), result));
+                    Ok(())
+                }
+                Some(WriteCommand::Eq(_, channel, points)) => match eq_report(channel, &points) {
                     Ok(bytes) if profile.has_eq => write(&device.hid, &bytes, ExchangeStage::CommandWrite),
                     _ => Err(Failure::Rejected(Problem::InvalidEq)),
                 },
@@ -1415,7 +1530,7 @@ pub fn spawn_device(
                 Some(
                     WriteCommand::Reset
                     | WriteCommand::Select(_)
-                    | WriteCommand::BoomArmLight(_)
+                    | WriteCommand::BoomArmLight(..)
                     | WriteCommand::Rescan
                     | WriteCommand::RetryConnection
                     | WriteCommand::RefreshState
@@ -1506,17 +1621,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn am8_requires_the_verified_b5_build() {
+    fn am8_rgb_checks_protocol_and_version_not_library_bytes() {
         let mut data = [0; 257];
         data[1..20].copy_from_slice(&[
             0xa5, 0x5a, 0, 14, 0x42, 0, 7, 4, 2, 43, 2, 2, 23, 2, 2, b'B', b'5', 1, 0x16,
         ]);
         assert!(am8_lighting(&data));
         assert!(am8_lighting(&data[1..]));
-        assert!(!am8_lighting(&data[..256]));
+        assert!(am8_lighting(&data[..20]));
+        assert!(!am8_lighting(&data[..19]));
         for i in 1..20 {
             data[i] ^= 1;
-            assert!(!am8_lighting(&data));
+            assert_eq!(am8_lighting(&data), (9..=14).contains(&i));
             data[i] ^= 1;
         }
         data[8] = 3;
@@ -1568,16 +1684,16 @@ mod tests {
                 interface_number: 0,
                 unit_token: "arm1".into(),
             },
-            // A9 alias 01A9 vendor fallback twice on same unit -> first Fallback, second DuplicateFallback
+            // A9 02A9 vendor fallback twice on same unit -> first Fallback, second DuplicateFallback
             InterfaceCandidate {
-                product_id: 0x01a9,
+                product_id: 0x02a9,
                 usage_page: 0xff01,
                 usage: 0x0001,
                 interface_number: 2,
                 unit_token: "a9-unit".into(),
             },
             InterfaceCandidate {
-                product_id: 0x01a9,
+                product_id: 0x02a9,
                 usage_page: 0xff02,
                 usage: 0x0002,
                 interface_number: 3,
@@ -1603,7 +1719,14 @@ mod tests {
             evals[3].1,
             SelectionDecision::FallbackUnexpectedInterface { found: 0, expected: 1 }
         );
-        assert!(matches!(evals[4].0, ProfileMatch::Alias(_)));
+        assert!(evals[4].0.is_confirmed_revision());
+        let alias = InterfaceCandidate {
+            product_id: 0x01a9,
+            ..candidates[4].clone()
+        };
+        let eval = evaluate_candidates(&[alias])[0];
+        assert!(matches!(eval.0, ProfileMatch::Alias(_)));
+        assert_eq!(eval.1, SelectionDecision::Skipped(SkipReason::UnconfirmedRevision));
         assert_eq!(evals[4].1, SelectionDecision::Fallback);
         assert_eq!(evals[5].1, SelectionDecision::Skipped(SkipReason::DuplicateFallbackForUnit));
         assert_eq!(evals[6].0, ProfileMatch::Unknown);

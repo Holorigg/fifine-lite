@@ -887,6 +887,69 @@ component NavItem inherits Rectangle {
     TipSource { text: root.collapsed ? root.text : ""; hovered: ta.has-hover; }
 }
 
+component StudioControl inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> suffix: " dB";
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <bool> enabled: true;
+    in property <float> step: 1;
+    in-out property <float> value;
+    callback edited(int);
+    spacing: 10px;
+    height: 32px;
+    Text { text: root.label; width: 134px; color: Theme.text; font-size: 13px; vertical-alignment: center; }
+    Slider {
+        horizontal-stretch: 1;
+        enabled: root.enabled;
+        value: (root.value - root.minimum) / (root.maximum - root.minimum);
+        moved(v) => {
+            let n = Math.round((root.minimum + v * (root.maximum - root.minimum)) / root.step) * root.step;
+            if n != root.value { root.value = n; root.edited(Math.round(n)); }
+        }
+    }
+    Text { width: 68px; text: Math.round(root.value * 100) / 100 + root.suffix; color: Theme.text-2; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+}
+
+component VoiceClip inherits HorizontalLayout {
+    in property <string> name;
+    in property <[float]> levels;
+    in property <float> seconds;
+    in property <bool> recording;
+    in property <bool> playing;
+    in property <bool> busy;
+    in property <bool> available;
+    callback record();
+    callback play();
+    callback stop();
+    height: 46px;
+    spacing: 10px;
+    Text { width: 20px; color: root.recording ? Theme.amber : Theme.text; text: root.name; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+    Rectangle {
+        background: Theme.inset;
+        border-radius: 6px;
+        horizontal-stretch: 1;
+        clip: true;
+        for bar[i] in root.levels: Rectangle {
+            x: 6px + (parent.width - 12px) * i / 80;
+            width: Math.max(1px, (parent.width - 12px) / 80 - 2px);
+            height: Math.max(2px, bar * (parent.height - 6px));
+            y: (parent.height - self.height)/2;
+            border-radius: 1px;
+            background: bar > 0 ? (root.recording ? Theme.amber : Theme.accent) : Theme.line;
+        }
+    }
+    Text { text: Math.round(root.seconds * 10) / 10 + " s"; color: Theme.text-2; width: 44px; horizontal-alignment: center; vertical-alignment: center; }
+    VerticalLayout {
+        alignment: center;
+        Button { width: 108px; enabled: root.available && (!root.busy || root.recording); text: root.recording ? @tr("Stop") : @tr("Record"); clicked => { if root.recording { root.stop(); } else { root.record(); } } }
+    }
+    VerticalLayout {
+        alignment: center;
+        Button { width: 104px; enabled: root.seconds > 0 && (!root.busy || root.playing); text: root.playing ? @tr("Stop") : @tr("Play"); clicked => { if root.playing { root.stop(); } else { root.play(); } } }
+    }
+}
+
 component PageHeader inherits HorizontalLayout {
     in property <string> title;
     spacing: 12px;
@@ -960,6 +1023,36 @@ export component AppWindow inherits Window {
     in property <string> app-version;
 
     // The microphone being controlled and what it can do.
+    in-out property <bool> direct-monitor;
+    in property <bool> direct-available;
+    in-out property <bool> auto-gain;
+    in property <bool> agc-available;
+    in-out property <bool> monitor-muted;
+    in-out property <bool> route-mic;
+    in-out property <bool> route-pc;
+    in property <bool> routing-available;
+    in-out property <float> reverb;
+    in property <bool> reverb-available;
+    in property <string> dsp-summary;
+    in property <bool> dsp-writable;
+    in property <bool> dsp-busy;
+    in property <bool> dsp-changed;
+    in-out property <bool> dsp-muted;
+    in-out property <bool> dsp-mono;
+    in-out property <bool> dsp-gate;
+    in-out property <float> dsp-gain;
+    in-out property <float> dsp-threshold;
+    in-out property <float> dsp-preamp;
+    callback dsp-action(string);
+    in property <[float]> bars-a;
+    in property <[float]> bars-b;
+    in property <float> clip-a;
+    in property <float> clip-b;
+    in property <int> recording;
+    in property <int> playing;
+    in property <bool> clip-error;
+    property <bool> clip-busy: root.recording != 0 || root.playing != 0;
+    callback clip-action(string, int);
     in property <string> firmware;
     in property <string> device-name;
     in property <[string]> device-names: [];
@@ -968,13 +1061,13 @@ export component AppWindow inherits Window {
     in property <bool> experimental: false;
     // Profile id of the model; picks its picture.
     in property <string> model-id;
-    property <bool> is-boom-arm: root.model-id == "bm88pro";
+    property <bool> is-boom-arm: root.model-id == "bm88pro" || root.model-id == "bm66pro" || root.model-id == "bm38";
     property <image> model-image: root.model-id == "am8pro" ? @image-url("images/genie/am8pro.png")
         : root.model-id == "am9" ? @image-url("images/genie/am9.png")
         : root.model-id == "a9" ? @image-url("images/genie/a9.png")
         : root.model-id == "am8" ? @image-url("images/genie/am8.png")
         : root.model-id == "am68" ? @image-url("images/genie/am68.png")
-        : root.model-id == "bm88pro" ? @image-url("images/genie/bm88pro.png")
+        : root.is-boom-arm ? @image-url("images/genie/bm88pro.png")
         : @image-url("");
     property <bool> has-image: root.model-image.width > 0;
     in property <bool> has-light-switch: false;
@@ -1115,16 +1208,15 @@ export component AppWindow inherits Window {
     in-out property <bool> level-active: false;
 
     // Built-in diagnostics (strictly English regardless of app UI language)
+    in-out property <int> diag-trace-id;
     in-out property <bool> diag-running: false;
-    in-out property <bool> diag-extended-prompt: false;
     in property <string> diag-mode-label: "Standard";
     in property <string> diag-system-summary: "";
     in property <[DiagDeviceView]> diag-devices: [];
     in property <string> diag-report-text: "";
     in-out property <string> diag-feedback: "";
-    in property <string> diag-extended-summary: "";
-    in property <[string]> diag-extended-will: [];
-    in property <[string]> diag-extended-wont: [];
+    in property <bool> diag-has-a9;
+    callback diag-a9-trace();
     callback diag-open();
     callback diag-rescan();
     callback diag-retry();
@@ -1225,6 +1317,7 @@ export component AppWindow inherits Window {
                 }
                 Rectangle { height: 8px; }
                 if !root.is-boom-arm && root.model-id != "am8" : NavItem { text: @tr("Mixer"); icon: Icons.mixer; collapsed: root.sidebar-collapsed; active: root.page == 0; clicked => { root.page = 0; } }
+                if !root.is-boom-arm : NavItem { text: @tr("Studio"); icon: Icons.mic; collapsed: root.sidebar-collapsed; active: root.page == 5; clicked => { root.page = 5; } }
                 if root.has-eq : NavItem { text: @tr("Equalizer"); icon: Icons.eq; collapsed: root.sidebar-collapsed; active: root.page == 1; clicked => { root.page = 1; } }
                 if root.has-lighting : NavItem { text: @tr("Lighting"); icon: Icons.sun; collapsed: root.sidebar-collapsed; active: root.page == 2; clicked => { root.page = 2; } }
                 Rectangle { }
@@ -1360,6 +1453,94 @@ export component AppWindow inherits Window {
             }
 
             // ═════════ Mixer ═════════
+            if root.page == 5 : VerticalLayout {
+                spacing: 14px;
+                PageHeader {
+                    title: @tr("Studio");
+                    Button { text: @tr("Device details"); icon: Icons.info; clicked => { root.tech-card-requested(); } }
+                }
+                if root.model-id == "am8" : Panel {
+                    VerticalLayout {
+                        padding: 14px; spacing: 9px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionLabel { text: "AM8 · DSP β"; vertical-alignment: center; horizontal-stretch: 1; }
+                            Button { text: root.dsp-busy ? @tr("Working…") : @tr("Read DSP"); enabled: root.device-ready && !root.dsp-busy; clicked => { root.dsp-action("read"); } }
+                            Button { text: @tr("Restore"); enabled: root.dsp-writable && root.dsp-changed && !root.dsp-busy; clicked => { root.dsp-action("restore"); } }
+                            Button { text: @tr("Apply"); kind: "primary"; enabled: root.dsp-writable && !root.dsp-busy; clicked => { root.dsp-action("apply"); } }
+                        }
+                        Text { text: root.dsp-summary != "" ? root.dsp-summary : @tr("Read DSP to load settings."); color: Theme.text-2; font-size: 12px; wrap: word-wrap; }
+                        if root.dsp-writable : VerticalLayout {
+                            spacing: 6px;
+                            StudioControl { label: @tr("Digital gain"); value <=> root.dsp-gain; minimum: -12; maximum: 12; step: 0.5; enabled: !root.dsp-busy; }
+                            StudioControl { label: @tr("Gate threshold"); value <=> root.dsp-threshold; minimum: -80; maximum: -15; enabled: root.dsp-gate && !root.dsp-busy; }
+                            StudioControl { label: @tr("Headphone gain"); value <=> root.dsp-preamp; minimum: -12; maximum: 6; step: 0.5; enabled: !root.dsp-busy; }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: @tr("DSP mute"); color: Theme.text; font-size: 13px; vertical-alignment: center; }
+                                Switch { checked <=> root.dsp-muted; enabled: !root.dsp-busy; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text { text: @tr("Noise gate"); color: Theme.text; font-size: 13px; vertical-alignment: center; }
+                                Switch { checked <=> root.dsp-gate; enabled: !root.dsp-busy; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text { text: @tr("Mono headphones"); color: Theme.text; font-size: 13px; vertical-alignment: center; }
+                                Switch { checked <=> root.dsp-mono; enabled: !root.dsp-busy; }
+                            }
+                            Text { text: @tr("EQ changes apply immediately. Restore resets this session."); color: Theme.text-3; font-size: 12px; wrap: word-wrap; }
+                        }
+                    }
+                }
+                if root.model-id == "am68" : Panel {
+                    VerticalLayout {
+                        padding: 16px; spacing: 10px;
+                        SectionLabel { text: @tr("AM68 · AUDIO CONTROLS"); }
+                        HorizontalLayout {
+                            spacing: 16px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                SettingRow { title: @tr("Automatic gain"); Switch { checked <=> root.auto-gain; enabled: root.device-ready && root.agc-available; toggled(on) => { root.setting-changed("agc", on ? 1 : 0); } } }
+                                SettingRow { title: @tr("Mute monitor"); Switch { checked <=> root.monitor-muted; enabled: root.device-ready && root.routing-available; toggled(on) => { root.setting-changed("monitor-mute", on ? 1 : 0); } } }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                SettingRow { title: @tr("Mic output"); Switch { checked <=> root.route-mic; enabled: root.device-ready && root.routing-available; toggled(on) => { root.setting-changed("route-mic", on ? 1 : 0); } } }
+                                SettingRow { title: @tr("PC output"); Switch { checked <=> root.route-pc; enabled: root.device-ready && root.routing-available; toggled(on) => { root.setting-changed("route-pc", on ? 1 : 0); } } }
+                            }
+                        }
+                        StudioControl { label: @tr("Reverb"); minimum: 0; maximum: 10; suffix: " / 10"; value <=> root.reverb; enabled: root.device-ready && root.reverb-available && root.voice-index == 0; edited(n) => { root.setting-changed("reverb", n); } }
+                        Text { text: @tr("Reverb requires the original voice."); font-size: 12px; color: Theme.text-3; wrap: word-wrap; }
+                    }
+                }
+                if root.model-id == "am9" || root.model-id == "a9" : Panel {
+                    VerticalLayout {
+                        padding: 14px;
+                        SettingRow { title: @tr("Direct monitoring"); Switch { checked <=> root.direct-monitor; enabled: root.device-ready && root.direct-available; toggled(on) => { root.setting-changed("realtime", on ? 1 : 0); } } }
+                    }
+                }
+                Panel {
+                    VerticalLayout {
+                        padding: 16px; spacing: 10px;
+                        HorizontalLayout {
+                            SectionLabel { text: @tr("VOICE COMPARISON"); vertical-alignment: center; horizontal-stretch: 1; }
+                            Button { text: @tr("Clear clips"); enabled: !root.clip-busy && (root.clip-a > 0 || root.clip-b > 0); clicked => { root.clip-action("clear",0); } }
+                        }
+                        Text { text: @tr("Record up to 8 s per clip."); color: Theme.text-2; font-size: 13px; wrap: word-wrap; }
+                        VoiceClip {
+                            name: "A"; available: root.device-ready; recording: root.recording == 1; playing: root.playing == 1; busy: root.clip-busy;
+                            seconds: root.clip-a; levels: root.bars-a;
+                            record => { root.clip-action("record",1); } play => { root.clip-action("play",1); } stop => { root.clip-action("stop",0); }
+                        }
+                        VoiceClip {
+                            name: "B"; available: root.device-ready; recording: root.recording == 2; playing: root.playing == 2; busy: root.clip-busy;
+                            seconds: root.clip-b; levels: root.bars-b;
+                            record => { root.clip-action("record",2); } play => { root.clip-action("play",2); } stop => { root.clip-action("stop",0); }
+                        }
+                        if root.clip-error : Text { text: @tr("Check the selected audio input and default playback device."); color: Theme.amber; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+
             if root.page == 0 : VerticalLayout {
                 spacing: 16px;
                 PageHeader {
@@ -1532,14 +1713,14 @@ export component AppWindow inherits Window {
                                 label: @tr("MICROPHONE");
                                 maximum: root.volume-max;
                                 value <=> root.input-volume;
-                                enabled: root.device-ready;
+                                enabled: root.device-ready && !root.auto-gain;
                                 changed(v) => { root.setting-changed("input-volume", v); }
                             }
                             if root.has-input && root.has-headphone : Rectangle { width: 1px; background: Theme.line; }
                             if root.has-headphone : Fader {
                                 horizontal-stretch: 1;
                                 label: @tr("HEADPHONES");
-                                maximum: root.volume-max;
+                                maximum: root.model-id == "am68" ? 33 : root.volume-max;
                                 value <=> root.headphone-volume;
                                 enabled: root.device-ready;
                                 changed(v) => { root.setting-changed("headphone-volume", v); }
@@ -2193,11 +2374,11 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // ═════════ Diagnostics (UI localized; exported report strictly English) ═════════
+            // ═════════ Diagnostics (English only) ═════════
             if root.page == 4 : VerticalLayout {
                 spacing: 12px;
                 PageHeader {
-                    title: @tr("Diagnostics");
+                    title: "Diagnostics";
                     Rectangle {
                         horizontal-stretch: 0;
                         height: 24px;
@@ -2209,7 +2390,7 @@ export component AppWindow inherits Window {
                             padding-left: 10px;
                             padding-right: 10px;
                             Text {
-                                text: root.diag-running ? @tr("Collecting…") : root.diag-mode-label;
+                                text: root.diag-running ? "Collecting…" : root.diag-mode-label;
                                 color: root.diag-running ? Theme.amber : Theme.text-2;
                                 font-size: 11px;
                                 font-weight: 600;
@@ -2218,7 +2399,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     Button {
-                        text: @tr("Back");
+                        text: "Back";
                         clicked => { root.page = 3; }
                     }
                 }
@@ -2227,36 +2408,41 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     Button {
-                        text: @tr("Rescan");
+                        text: "Rescan";
                         enabled: !root.diag-running;
                         clicked => { root.diag-rescan(); }
                     }
                     Button {
-                        text: @tr("Retry connection");
+                        text: "Retry connection";
                         enabled: !root.diag-running;
                         clicked => { root.diag-retry(); }
                     }
                     Button {
-                        text: @tr("Extended diagnostics…");
+                        text: "Extended diagnostics";
                         enabled: !root.diag-running;
-                        tip: @tr("Shows what will be checked before running read-only HID open and status probes.");
-                        clicked => { root.diag-extended-prompt = true; }
+                        tip: "Check USB access and device status.";
+                        clicked => { root.diag-run-extended(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Button {
-                        text: @tr("Copy report");
+                        text: "Copy report";
                         kind: "primary";
                         enabled: !root.diag-running && root.diag-report-text != "";
                         clicked => { root.diag-copy(); }
                     }
                     Button {
-                        text: @tr("Save report");
+                        text: "Save report";
                         icon: Icons.export;
                         enabled: !root.diag-running && root.diag-report-text != "";
                         clicked => { root.diag-save(); }
                     }
                 }
 
+                if root.diag-has-a9 : HorizontalLayout {
+                    spacing: 10px;
+                    Button { text: "Test A9 buttons (15 s)"; enabled: !root.diag-running; clicked => { root.diag-a9-trace(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
                 if root.diag-feedback != "" : Text {
                     text: root.diag-feedback;
                     color: Theme.green;
@@ -2270,13 +2456,13 @@ export component AppWindow inherits Window {
                         padding: 12px;
                         spacing: 8px;
                         Text {
-                            text: root.diag-system-summary != "" ? root.diag-system-summary : @tr("Collecting system information…");
+                            text: root.diag-system-summary != "" ? root.diag-system-summary : "Collecting system information…";
                             color: Theme.text-2;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
                         if root.diag-devices.length == 0 && !root.diag-running : Text {
-                            text: @tr("No FIFINE USB devices (VID 3142) detected.");
+                            text: "No FIFINE USB devices (VID 3142) detected.";
                             color: Theme.amber;
                             font-size: 12px;
                         }
@@ -2329,9 +2515,9 @@ export component AppWindow inherits Window {
                         padding: 12px;
                         spacing: 8px;
                         HorizontalLayout {
-                            SectionLabel { text: @tr("REPORT PREVIEW (ANONYMIZED, ENGLISH)"); horizontal-stretch: 1; }
+                            SectionLabel { text: "REPORT PREVIEW (ANONYMIZED, ENGLISH)"; horizontal-stretch: 1; }
                             Text {
-                                text: @tr("No serial numbers, usernames, paths, or audio capture");
+                                text: "No serial numbers, usernames, paths, or audio capture";
                                 color: Theme.text-3;
                                 font-size: 11px;
                             }
@@ -2351,7 +2537,7 @@ export component AppWindow inherits Window {
                                 content-height: preview-text.preferred-height + 16px;
                                 preview-text := Text {
                                     width: parent.width;
-                                    text: root.diag-report-text != "" ? root.diag-report-text : @tr("Running standard diagnostics…");
+                                    text: root.diag-report-text != "" ? root.diag-report-text : "Running standard diagnostics…";
                                     color: Theme.text-2;
                                     font-size: 12px;
                                     font-family: "Consolas";
@@ -2448,17 +2634,17 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Connected device technical card (UI labels localized; technical values kept exact)
+    // Connected device technical card (English only)
     if root.tech-card-open : Dialog {
         dialog-width: 460px;
         dismissed => { root.tech-card-open = false; }
-        Text { text: @tr("Device Technical Details"); color: Theme.text; font-size: 15px; font-weight: 600; }
+        Text { text: "Device Technical Details"; color: Theme.text; font-size: 15px; font-weight: 600; }
         Panel {
             VerticalLayout {
                 padding: 12px;
                 spacing: 8px;
                 HorizontalLayout {
-                    Text { width: 170px; text: @tr("Model"); color: Theme.text-3; font-size: 12px; }
+                    Text { width: 170px; text: "Model"; color: Theme.text-3; font-size: 12px; }
                     Text { horizontal-stretch: 1; text: root.tech-model; color: Theme.text; font-size: 12px; font-weight: 600; wrap: word-wrap; }
                 }
                 HorizontalLayout {
@@ -2466,15 +2652,15 @@ export component AppWindow inherits Window {
                     Text { horizontal-stretch: 1; text: root.tech-pid; color: Theme.text; font-size: 12px; font-family: "Consolas"; }
                 }
                 HorizontalLayout {
-                    Text { width: 170px; text: @tr("USB revision (bcdDevice)"); color: Theme.text-3; font-size: 12px; }
+                    Text { width: 170px; text: "USB revision (bcdDevice)"; color: Theme.text-3; font-size: 12px; }
                     Text { horizontal-stretch: 1; text: root.tech-bcd; color: Theme.text; font-size: 12px; font-family: "Consolas"; }
                 }
                 HorizontalLayout {
-                    Text { width: 170px; text: @tr("Firmware"); color: Theme.text-3; font-size: 12px; }
+                    Text { width: 170px; text: "Firmware"; color: Theme.text-3; font-size: 12px; }
                     Text { horizontal-stretch: 1; text: root.tech-firmware; color: Theme.text; font-size: 12px; font-family: "Consolas"; }
                 }
                 HorizontalLayout {
-                    Text { width: 170px; text: @tr("Available features"); color: Theme.text-3; font-size: 12px; }
+                    Text { width: 170px; text: "Available features"; color: Theme.text-3; font-size: 12px; }
                     Text { horizontal-stretch: 1; text: root.tech-features; color: Theme.text-2; font-size: 12px; wrap: word-wrap; }
                 }
             }
@@ -2484,59 +2670,16 @@ export component AppWindow inherits Window {
             spacing: 8px;
             alignment: end;
             Button {
-                text: @tr("Diagnostics");
+                text: "Diagnostics";
                 clicked => {
                     root.tech-card-open = false;
                     root.diag-open();
                 }
             }
             Button {
-                text: @tr("Close");
+                text: "Close";
                 kind: "primary";
                 clicked => { root.tech-card-open = false; }
-            }
-        }
-    }
-
-    // Extended diagnostics disclosure dialog
-    if root.diag-extended-prompt : Dialog {
-        dialog-width: 520px;
-        dismissed => { root.diag-extended-prompt = false; }
-        Text { text: @tr("Run Extended Diagnostics?"); color: Theme.text; font-size: 15px; font-weight: 600; }
-        Text { text: root.diag-extended-summary; color: Theme.text-2; font-size: 13px; wrap: word-wrap; }
-        Panel {
-            VerticalLayout {
-                padding: 12px;
-                spacing: 6px;
-                SectionLabel { text: @tr("WILL CHECK (READ-ONLY)"); }
-                for item in root.diag-extended-will : Text {
-                    text: "- " + item;
-                    color: Theme.text-2;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-                Rectangle { height: 4px; }
-                SectionLabel { text: @tr("WILL NOT DO"); }
-                for item in root.diag-extended-wont : Text {
-                    text: "- " + item;
-                    color: Theme.text-3;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-            }
-        }
-        HorizontalLayout {
-            padding-top: 4px;
-            spacing: 8px;
-            alignment: end;
-            Button { text: @tr("Cancel"); clicked => { root.diag-extended-prompt = false; } }
-            Button {
-                text: @tr("Run extended check");
-                kind: "primary";
-                clicked => {
-                    root.diag-extended-prompt = false;
-                    root.diag-run-extended();
-                }
             }
         }
     }
@@ -2659,7 +2802,7 @@ export component AppWindow inherits Window {
     }
 
     // Tooltip
-    if Tip.text != "" && !root.close-prompt && !root.confirm-reset && !root.tech-card-open && !root.diag-extended-prompt && !root.update-dialog-open : Rectangle {
+    if Tip.text != "" && !root.close-prompt && !root.confirm-reset && !root.tech-card-open && !root.update-dialog-open : Rectangle {
         property <length> w: Math.min(tip-measure.preferred-width, 300px) + 20px;
         property <length> below: Tip.y + Tip.anchor-height + 6px;
         x: Math.clamp(Tip.x - self.w / 2, 8px, root.width - self.w - 8px);

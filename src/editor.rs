@@ -18,6 +18,7 @@ fn no_point() -> &'static str {
 #[derive(Default)]
 struct ChannelState {
     current: Vec<EqPoint>,
+    template: Option<crate::genie2::Preset>,
     device_default: Option<Vec<EqPoint>>,
     preset_index: usize,
     base_preset_index: usize,
@@ -32,6 +33,8 @@ pub struct EqEditor {
     pub channel: EqChannel,
     pub selected: Option<usize>,
     pub locked: bool,
+    pub generation: u64,
+    pub device_key: String,
 }
 
 impl EqEditor {
@@ -42,6 +45,8 @@ impl EqEditor {
             channel: EqChannel::Microphone,
             selected: None,
             locked: true,
+            generation: 0,
+            device_key: String::new(),
         })
     }
 
@@ -114,6 +119,7 @@ impl EqEditor {
     /// Forgets what was read from the microphone, so the next state report is taken as
     /// the new starting point (after a factory reset or a reconnect).
     pub fn forget_device(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.channels = [ChannelState::default(), ChannelState::default()];
         self.selected = None;
     }
@@ -237,9 +243,39 @@ impl EqEditor {
         Ok(())
     }
 
+    pub fn export_genie2(&self) -> Result<String, String> {
+        let template = (self.preset_index() == self.presets.custom_index(self.channel))
+            .then(|| self.active().template.as_ref())
+            .flatten();
+        crate::genie2::export(self.points(), self.channel, template)
+    }
+
     pub fn import(&mut self, json: &str) -> Result<(), String> {
-        let points = import_genie_json(json)?;
+        let template = if json.trim_start().starts_with('{') {
+            let preset = crate::genie2::Preset::parse(json)?;
+            if preset.channel() != self.channel {
+                return Err(match preset.channel() {
+                    EqChannel::Microphone => tr(
+                        "Select the microphone channel before importing",
+                        "Перед импортом выберите канал микрофона",
+                    ),
+                    EqChannel::Output => tr(
+                        "Select the headphone channel before importing",
+                        "Перед импортом выберите канал наушников",
+                    ),
+                }
+                .into());
+            }
+            Some(preset)
+        } else {
+            None
+        };
+        let points = match &template {
+            Some(p) => p.points()?,
+            None => import_genie_json(json)?,
+        };
         self.edit(|current| *current = points)?;
+        self.active_mut().template = template;
         self.selected = None;
         Ok(())
     }

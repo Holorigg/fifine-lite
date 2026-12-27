@@ -1,0 +1,585 @@
+//! Standard AM8 only (3142:A010, MI_04, FF00:55AA).
+//! ACP controls are volatile. Never use these selectors for bootloader operations.
+//! Interoperability evidence: NightXXT/am8lab and Austrum-lab/fifine-am8.
+use crate::protocol::{EqChannel, EqPoint};
+use crate::transport::Transport as HidDevice;
+use sha2::{Digest, Sha256};
+use std::{thread, time::Duration};
+
+const GAIN: u8 = 0x95;
+const GATE: u8 = 0x90;
+const EQ: u8 = 0x99;
+const PHONES: u8 = 0x8d;
+const DAC: u8 = 9;
+const NODES: [u8; 5] = [GAIN, GATE, EQ, PHONES, DAC];
+const GRAPH: &str = "bd9dbe74994cbb96cb2981c6bb340aae5b894409cf290378c6e0201ffc2f131d";
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Inspect,
+    Apply {
+        gain: i16,
+        mute: bool,
+        gate: bool,
+        threshold: i16,
+        mono: bool,
+        preamp: i16,
+    },
+    Equalizer(EqChannel, Vec<EqPoint>),
+    Restore,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct View {
+    pub summary: String,
+    pub writable: bool,
+    pub gain: i16,
+    pub muted: bool,
+    pub gate: bool,
+    pub threshold: i16,
+    pub mono: bool,
+    pub preamp: i16,
+    pub mic: Vec<EqPoint>,
+    pub phones: Vec<EqPoint>,
+    pub changed: bool,
+}
+
+fn packet(op: u8, payload: &[u8]) -> [u8; 257] {
+    let mut report = [0; 257];
+    report[1..5].copy_from_slice(&[0xa5, 0x5a, op, payload.len() as u8]);
+    report[5..5 + payload.len()].copy_from_slice(payload);
+    report[5 + payload.len()] = 0x16;
+    report
+}
+
+fn reply(data: &[u8], op: u8) -> Option<&[u8]> {
+    let b = data.strip_prefix(&[0]).unwrap_or(data);
+    if !b.starts_with(&[0xa5, 0x5a, op]) {
+        return None;
+    }
+    let n = usize::from(*b.get(3)?);
+    if n == 0 || b.get(4 + n) != Some(&0x16) {
+        return None;
+    }
+    Some(&b[4..4 + n])
+}
+
+trait Port {
+    fn query(&self, op: u8, payload: &[u8], seq: Option<u8>) -> Result<Vec<u8>>;
+    fn set(&self, op: u8, index: usize, value: i16) -> Result<()>;
+}
+
+impl Port for HidDevice {
+    fn query(&self, op: u8, payload: &[u8], seq: Option<u8>) -> Result<Vec<u8>> {
+        self.send_output_report(&packet(op, payload))
+            .map_err(|_| format!("SET_REPORT failed at 0x{op:02X}"))?;
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(25));
+            let mut raw = [0; 257];
+            let n = self
+                .get_input_report(&mut raw)
+                .map_err(|_| format!("GET_REPORT failed at 0x{op:02X}"))?;
+            if let Some(b) = reply(&raw[..n], op) {
+                if op == 0x80
+                    && (b.first() != Some(&seq.unwrap_or(0)) || (seq.unwrap_or(0) == 0 && b.get(3) != payload.first()))
+                {
+                    continue;
+                }
+                return Ok(b.to_vec());
+            }
+        }
+        Err(format!("Missing or stale ACP reply at 0x{op:02X}"))
+    }
+    fn set(&self, op: u8, index: usize, value: i16) -> Result<()> {
+        let allowed = match op {
+            GAIN => matches!(index, 1 | 2),
+            GATE => index <= 1,
+            EQ | PHONES => index < 53 && index != 2,
+            DAC => index == 7 && matches!(value, 0 | 2),
+            _ => false,
+        };
+        if !allowed {
+            return Err("Unexpected DSP selector".into());
+        }
+        let [lo, hi] = value.to_le_bytes();
+        self.send_output_report(&packet(op, &[index as u8, lo, hi]))
+            .map_err(|_| format!("Write failed at 0x{op:02X}/{index}"))?;
+        thread::sleep(Duration::from_millis(120));
+        Ok(())
+    }
+}
+
+fn identity(io: &impl Port) -> Result<Vec<u8>> {
+    let id = io.query(0, &[], None)?;
+    if !matches!(id.as_slice(), [0x42, _, _, _, _, _, _, _, _, _, 2, 0x42, 0x35, 1]) {
+        return Err("Unrecognized AM8 B5 identity. Controls locked.".into());
+    }
+    Ok(id)
+}
+
+fn graph(io: &impl Port) -> Result<(usize, bool)> {
+    let mode = io.query(0x80, &[6], None)?;
+    if !matches!(mode.as_slice(), [0, 255, 0, 6, _, 0, 1]) || io.query(0xfc, &[], None)? != b"HunXiang" {
+        return Err("Unknown DSP mode or device tag".into());
+    }
+    let mut data = Vec::new();
+    let mut size = 0;
+    for seq in 0..32 {
+        let p = io.query(0x80, &[2], Some(seq))?;
+        let start = if seq == 0 {
+            if p.len() < 7 || p[1..4] != [255, 0, 2] {
+                return Err("Bad DSP header".into());
+            }
+            size = usize::from(u16::from_le_bytes([p[4], p[5]]));
+            6
+        } else {
+            1
+        };
+        if p.len() < start + 2 || p[0] != seq {
+            return Err("Bad DSP sequence".into());
+        }
+        data.extend_from_slice(&p[start..p.len() - 1]);
+        if data.len() > size {
+            return Err("DSP table too long".into());
+        }
+        match p.last() {
+            Some(0) => {}
+            Some(1) if size == data.len() => {
+                return Ok((size, size == 2931 && format!("{:x}", Sha256::digest(&data)) == GRAPH));
+            }
+            _ => return Err("Incomplete DSP table".into()),
+        }
+    }
+    Err("DSP table exceeded 32 packets".into())
+}
+
+fn block(io: &impl Port, op: u8) -> Result<Vec<i16>> {
+    let p = io.query(op, &[], None)?;
+    let len = match op {
+        GAIN => 3,
+        GATE => 5,
+        EQ | PHONES => 53,
+        DAC => 14,
+        _ => return Err("Unexpected node".into()),
+    };
+    if p.len() != 1 + len * 2 || p[0] != 255 {
+        return Err(format!("0x{op:02X}: expected {len} words, got {} bytes", p.len()));
+    }
+    let w: Vec<_> = p[1..]
+        .chunks_exact(2)
+        .map(|p| i16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    let ok = match op {
+        GAIN => matches!(w[0], 0 | 1) && matches!(w[1], 0 | 1) && (-9000..=2400).contains(&w[2]),
+        GATE => matches!(w[0], 0 | 1) && (-10000..=0).contains(&w[1]),
+        DAC => w[0] == 3 && (0..=8).contains(&w[1]) && (0..=3).contains(&w[2]) && matches!(w[7], 0 | 2),
+        EQ | PHONES => {
+            matches!(w[0], 0 | 1)
+                && (-6144..=4608).contains(&w[1])
+                && w[3..].chunks_exact(5).all(|b| {
+                    b[0] == 0
+                        || (b[0] == 1
+                            && (0..=6).contains(&b[1])
+                            && (20..=20100).contains(&b[2])
+                            && b[3] > 0
+                            && (-6144..=6144).contains(&b[4]))
+                })
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err(format!("Unexpected values in 0x{op:02X}"));
+    }
+    Ok(w)
+}
+
+fn points(words: &[i16]) -> Vec<EqPoint> {
+    if words[0] == 0 {
+        return vec![];
+    }
+    words[3..]
+        .chunks_exact(5)
+        .filter(|b| b[0] == 1)
+        .map(|b| EqPoint {
+            filter_type: b[1] as u16,
+            frequency_hz: b[2] as u16,
+            q: b[3] as f32 / 1024.,
+            gain_db: b[4] as f32 / 256.,
+        })
+        .collect()
+}
+
+fn encode_eq(words: &mut [i16], channel: EqChannel, pts: &[EqPoint]) -> Result<()> {
+    crate::protocol::eq_report(channel, pts).map_err(str::to_owned)?;
+    words[0] = i16::from(!pts.is_empty());
+    for (i, b) in words[3..].chunks_exact_mut(5).enumerate() {
+        if let Some(p) = pts.get(i) {
+            b.copy_from_slice(&[
+                1,
+                p.filter_type as i16,
+                p.frequency_hz as i16,
+                (p.q * 1024.).round() as i16,
+                (p.gain_db * 256.).round() as i16,
+            ]);
+        } else {
+            b[0] = 0;
+        }
+    }
+    Ok(())
+}
+
+type Blocks = [Vec<i16>; 5];
+fn blocks(io: &impl Port) -> Result<Blocks> {
+    Ok([
+        block(io, GAIN)?,
+        block(io, GATE)?,
+        block(io, EQ)?,
+        block(io, PHONES)?,
+        block(io, DAC)?,
+    ])
+}
+
+fn replace(io: &impl Port, op: u8, was: &[i16], next: &[i16]) -> Result<()> {
+    if op == DAC {
+        if was[7] != next[7] {
+            io.set(DAC, 7, next[7])?;
+        }
+        if block(io, DAC)?[7] != next[7] {
+            return Err("Headphone mode did not latch".into());
+        }
+        return Ok(());
+    }
+    let bypass = matches!(op, EQ | PHONES | GATE) && was[0] == 1 && was[1..] != next[1..];
+    if bypass {
+        io.set(op, 0, 0)?;
+    }
+    for i in 1..next.len() {
+        if was[i] != next[i] {
+            io.set(op, i, next[i])?;
+        }
+    }
+    if (if bypass { 0 } else { was[0] }) != next[0] {
+        io.set(op, 0, next[0])?;
+    }
+    if block(io, op)? != next {
+        return Err(format!("Readback mismatch at 0x{op:02X}"));
+    }
+    Ok(())
+}
+
+enum Inspection {
+    ReadOnly(String),
+    Editable(Box<Session>),
+}
+
+struct Session {
+    id: Vec<u8>,
+    initial: Blocks,
+    last: Blocks,
+    summary: String,
+    writable: bool,
+}
+
+impl Session {
+    fn inspect(io: &impl Port) -> Result<Inspection> {
+        let id = identity(io)?;
+        let (size, known) = graph(io)?;
+        let writable = matches!(id[1..4], [0, 7, 1 | 3]) && known;
+        let summary = format!(
+            "B5 {}.{}.{} · DSP {size} bytes · {}",
+            id[1],
+            id[2],
+            id[3],
+            if writable {
+                "matched · experimental"
+            } else {
+                "read only"
+            }
+        );
+        // The 0.7.4 DSP layout differs from older versions. Do not query
+        // individual selectors when the table does not match.
+        if !writable {
+            return Ok(Inspection::ReadOnly(summary));
+        }
+        let initial = blocks(io).map_err(|why| format!("{summary} · {why}"))?;
+        Ok(Inspection::Editable(Box::new(Self {
+            id,
+            last: initial.clone(),
+            initial,
+            summary,
+            writable,
+        })))
+    }
+
+    fn view(&self) -> View {
+        let [gain, gate, eq, hp, dac] = &self.last;
+        View {
+            summary: self.summary.clone(),
+            writable: self.writable,
+            gain: gain[2],
+            muted: gain[1] == 1,
+            gate: gate[0] == 1,
+            threshold: gate[1],
+            mono: dac[7] == 2,
+            preamp: hp[1],
+            mic: points(eq),
+            phones: points(hp),
+            changed: self.last[..4] != self.initial[..4] || dac[7] != self.initial[4][7],
+        }
+    }
+
+    fn execute(&mut self, io: &impl Port, action: Action) -> Result<View> {
+        if !self.writable || identity(io)? != self.id {
+            return Err("Device changed or read only. Inspect again.".into());
+        }
+        let before = blocks(io)?;
+        let restore = matches!(action, Action::Restore);
+        if !restore && (before[..4] != self.last[..4] || before[4][7] != self.last[4][7]) {
+            return Err("Settings changed outside Lite. Read DSP again before editing.".into());
+        }
+        let mut next = before.clone();
+        match action {
+            Action::Apply {
+                gain,
+                mute,
+                gate,
+                threshold,
+                mono,
+                preamp,
+            } => {
+                if !(-1200..=1200).contains(&gain)
+                    || !(-8000..=-1500).contains(&threshold)
+                    || !(-3072..=1536).contains(&preamp)
+                {
+                    return Err("Value outside control range".into());
+                }
+                next[0][1] = i16::from(mute);
+                next[0][2] = gain;
+                next[1][0] = i16::from(gate);
+                next[1][1] = threshold;
+                next[4][7] = if mono { 2 } else { 0 };
+                if next[3][1] != preamp {
+                    if next[3][0] == 0 && next[3][3..].chunks_exact(5).any(|p| p[0] != 0) {
+                        return Err("Apply your headphone EQ first to avoid enabling stored filters.".into());
+                    }
+                    next[3][0] = 1;
+                    next[3][1] = preamp;
+                }
+            }
+            Action::Equalizer(ch, pts) => {
+                let i = if ch == EqChannel::Microphone { 2 } else { 3 };
+                encode_eq(&mut next[i], ch, &pts)?;
+            }
+            Action::Restore => next = self.initial.clone(),
+            Action::Inspect => return Err("Use inspection before editing".into()),
+        }
+        let mut touched = Vec::new();
+        for (i, &node) in NODES.iter().enumerate() {
+            if before[i] == next[i] || (node == DAC && before[i][7] == next[i][7]) {
+                continue;
+            }
+            touched.push(i);
+            if let Err(why) = replace(io, node, &before[i], &next[i]) {
+                let mut recovered = identity(io).ok().as_ref() == Some(&self.id);
+                if recovered {
+                    for &j in touched.iter().rev() {
+                        let op = NODES[j];
+                        let result = block(io, op).and_then(|now| replace(io, op, &now, &before[j]));
+                        if result.is_err() {
+                            recovered = false;
+                        }
+                    }
+                }
+                if !recovered {
+                    self.writable = false;
+                }
+                return Err(format!(
+                    "{why}. {}",
+                    if recovered {
+                        "Previous values restored."
+                    } else {
+                        "Restore unconfirmed. Stop and reconnect."
+                    }
+                ));
+            }
+        }
+        self.last = next;
+        Ok(self.view())
+    }
+}
+
+/// Lives on the same worker as the USB handle. Never share a baseline between connections.
+#[derive(Default)]
+pub struct Controller(Option<Session>);
+impl Controller {
+    pub(crate) fn run(&mut self, io: &HidDevice, action: Action) -> Result<View> {
+        if matches!(action, Action::Inspect) {
+            // An unsupported table is a valid, read-only inspection result.
+            let mut s = match Session::inspect(io) {
+                Ok(Inspection::Editable(s)) => *s,
+                Ok(Inspection::ReadOnly(summary)) => {
+                    self.0 = None;
+                    return Ok(View {
+                        summary,
+                        ..Default::default()
+                    });
+                }
+                Err(why) => {
+                    self.0 = None;
+                    return Err(why);
+                }
+            };
+            if let Some(old) = &self.0
+                && old.id == s.id
+                && old.writable
+                && s.writable
+            {
+                s.initial = old.initial.clone();
+            }
+            let v = s.view();
+            self.0 = Some(s);
+            Ok(v)
+        } else {
+            self.0.as_mut().ok_or("Read DSP before editing")?.execute(io, action)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    const ID: [u8; 14] = [66, 0, 7, 1, 2, 43, 2, 2, 23, 2, 2, 66, 53, 1];
+    #[test]
+    fn foreign_graph_and_new_rgb_firmware_never_touch_dsp_nodes() {
+        struct Unknown(u8);
+        impl Port for Unknown {
+            fn query(&self, op: u8, payload: &[u8], _: Option<u8>) -> Result<Vec<u8>> {
+                let mut id = ID;
+                id[3] = self.0;
+                match (op, payload) {
+                    (0, []) => Ok(id.to_vec()),
+                    (0xfc, []) => Ok(b"HunXiang".to_vec()),
+                    (0x80, [6]) => Ok(vec![0, 255, 0, 6, 0, 0, 1]),
+                    (0x80, [2]) => Ok(vec![0, 255, 0, 2, 1, 0, 1, 1]),
+                    _ => panic!("inspecting unknown DSP must stop after the layout"),
+                }
+            }
+            fn set(&self, _: u8, _: usize, _: i16) -> Result<()> {
+                panic!("unexpected write")
+            }
+        }
+        for minor in [1, 3, 4, 5] {
+            assert!(matches!(Session::inspect(&Unknown(minor)), Ok(Inspection::ReadOnly(_))));
+        }
+    }
+
+    struct Fake {
+        values: RefCell<Blocks>,
+        writes: Cell<usize>,
+        drop_at: usize,
+    }
+    impl Port for Fake {
+        fn query(&self, op: u8, _: &[u8], _: Option<u8>) -> Result<Vec<u8>> {
+            if op == 0 {
+                return Ok(ID.to_vec());
+            }
+            let i = NODES.iter().position(|&n| n == op).ok_or("node")?;
+            Ok([255]
+                .into_iter()
+                .chain(self.values.borrow()[i].iter().flat_map(|w| w.to_le_bytes()))
+                .collect())
+        }
+        fn set(&self, op: u8, index: usize, value: i16) -> Result<()> {
+            let i = NODES.iter().position(|&n| n == op).unwrap();
+            self.writes.set(self.writes.get() + 1);
+            if self.writes.get() != self.drop_at {
+                self.values.borrow_mut()[i][index] = value;
+            }
+            Ok(())
+        }
+    }
+    fn fixture(drop_at: usize) -> (Fake, Session) {
+        let mut initial = [
+            vec![1, 0, 600],
+            vec![0, -4500, 3, 5, 500],
+            vec![0; 53],
+            vec![0; 53],
+            vec![0; 14],
+        ];
+        initial[4][0] = 3;
+        (
+            Fake {
+                values: RefCell::new(initial.clone()),
+                writes: Cell::new(0),
+                drop_at,
+            },
+            Session {
+                id: ID.to_vec(),
+                last: initial.clone(),
+                initial,
+                summary: String::new(),
+                writable: true,
+            },
+        )
+    }
+    fn change() -> Action {
+        Action::Apply {
+            gain: 300,
+            mute: true,
+            gate: true,
+            threshold: -4800,
+            mono: true,
+            preamp: -256,
+        }
+    }
+    #[test]
+    fn exact_framing_and_stale_reply_rejection() {
+        let bytes = packet(0, &ID);
+        assert_eq!(reply(&bytes, 0), Some(ID.as_slice()));
+        assert_eq!(reply(&bytes[1..], 0), Some(ID.as_slice()));
+        assert_eq!(reply(&bytes, GATE), None);
+        assert_eq!(reply(&bytes[..18], 0), None);
+    }
+    #[test]
+    fn restore_only_writes_validated_fields() {
+        let (io, mut s) = fixture(0);
+        let v = s.execute(&io, change()).unwrap();
+        assert!(v.muted && v.gate && v.mono && v.changed);
+        assert!(!s.execute(&io, Action::Restore).unwrap().changed);
+        assert_eq!(*io.values.borrow(), s.initial);
+    }
+    #[test]
+    fn dropped_parameter_rolls_back() {
+        let (io, mut s) = fixture(3);
+        assert!(s.execute(&io, change()).is_err());
+        assert_eq!(*io.values.borrow(), s.initial);
+    }
+    #[test]
+    fn no_write_on_mismatch_or_external_change() {
+        let (io, mut s) = fixture(0);
+        s.writable = false;
+        assert!(s.execute(&io, change()).is_err());
+        s.writable = true;
+        io.values.borrow_mut()[0][2] = 700;
+        assert!(s.execute(&io, change()).is_err());
+        assert_eq!(io.writes.get(), 0);
+    }
+    #[test]
+    fn independent_eq_roundtrip() {
+        let (io, mut s) = fixture(0);
+        let pt = EqPoint {
+            frequency_hz: 1000,
+            filter_type: 0,
+            q: 1.,
+            gain_db: -3.5,
+        };
+        let v = s
+            .execute(&io, Action::Equalizer(EqChannel::Output, vec![pt.clone()]))
+            .unwrap();
+        assert_eq!(v.phones, vec![pt]);
+        assert!(v.mic.is_empty());
+        assert!(!s.execute(&io, Action::Restore).unwrap().changed);
+    }
+}

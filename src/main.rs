@@ -9,14 +9,14 @@ mod tray;
 use app_settings::{AppSettings, CloseAction, Language, LightSettings, TRAY_FLAG};
 use fifine_lite::device::{B5ProbeOutcome, DeviceEvent, DeviceInfo, Problem, WriteCommand, spawn_device};
 use fifine_lite::diagnostics::{
-    self, DeviceStatusKind, DiagnosticsMode, DiagnosticsReport, extended_probe_plan, format_report,
+    self, DeviceStatusKind, DiagnosticsMode, DiagnosticsReport, format_report,
     technical_card_for_device,
 };
 use fifine_lite::editor::EqEditor;
 use fifine_lite::i18n::{self, tr};
 use fifine_lite::level::{Consumer, LevelMonitor, list_audio_input_names};
 use fifine_lite::light::LightMode;
-use fifine_lite::profile::{self, BM88_PRO_ID, PROFILES, Profile};
+use fifine_lite::profile::{self, PROFILES, Profile};
 use fifine_lite::protocol::{DeviceState, PATTERN_CUSTOM, Setting};
 use fifine_lite::updater::{
     self, CheckOutcome, DownloadProgress, InstallOutcome, RELEASES_PAGE_URL, UpdateInfo,
@@ -74,7 +74,6 @@ struct App {
     active_device: RefCell<Option<DeviceInfo>>,
     /// Latest collected diagnostics report and its exact formatted English text.
     last_diag_report: RefCell<Option<DiagnosticsReport>>,
-    last_diag_text: RefCell<String>,
     /// Monotonic counter so stale async diagnostics results are ignored.
     diag_generation: Cell<u64>,
     /// Kept alive on the UI thread so X11/Wayland/Windows clipboard ownership persists.
@@ -112,7 +111,7 @@ fn problem_text(problem: &Problem) -> String {
                 .to_owned()
         }
         Problem::UnsupportedAm8(Some([0, 7, 3])) => tr(
-            "AM8 B5 0.7.3 does not respond to RGB commands. Lighting requires the tested B5 0.7.4 build.",
+            "AM8 B5 0.7.3 does not respond to RGB commands. RGB was tested on B5 0.7.4.",
             "AM8 B5 0.7.3 не реагирует на команды RGB. Подсветка проверена на B5 0.7.4.",
         ).to_owned(),
         Problem::UnsupportedAm8(Some([a, b, c])) => format!(
@@ -184,7 +183,6 @@ impl App {
             devices: RefCell::default(),
             active_device: RefCell::default(),
             last_diag_report: RefCell::default(),
-            last_diag_text: RefCell::default(),
             diag_generation: Cell::new(0),
             clipboard: RefCell::default(),
             pending_update: RefCell::default(),
@@ -343,6 +341,16 @@ impl App {
     /// Lays the controls out for a model and loads that model's lighting choices.
     fn show_profile(&self, ui: &AppWindow, profile: &'static Profile) {
         self.profile.set(profile);
+        ui.set_dsp_writable(false);
+        ui.set_dsp_busy(false);
+        ui.set_dsp_changed(false);
+        ui.set_dsp_summary("".into());
+        ui.set_direct_available(false);
+        ui.set_auto_gain(false);
+        ui.set_agc_available(false);
+        ui.set_routing_available(false);
+        ui.set_reverb_available(false);
+        self.level.audition.clear();
         let (codes, layout) = (&profile.codes, profile.layout.as_ref());
         ui.set_device_name(profile.name.into());
         ui.set_firmware("".into());
@@ -369,7 +377,7 @@ impl App {
             ui.set_light_on(true);
         }
         let page = ui.get_page();
-        if (profile.is_boom_arm() || profile.is_am8()) && matches!(page, 0 | 1) {
+        if (profile.is_boom_arm() && matches!(page, 0 | 1 | 5)) || (profile.is_am8() && matches!(page, 0 | 1)) {
             ui.set_page(2);
         } else if (page == 1 && !profile.has_eq) || (page == 2 && profile.leds == 0 && profile.patterns == 0) {
             ui.set_page(0);
@@ -413,11 +421,45 @@ impl App {
             if let Some(on) = state.light_on {
                 ui.set_light_on(on);
             }
+            if let Some(v) = state.revision {
+                if !profile.is_am8() {
+                    ui.set_firmware(format!("V{v}").into());
+                }
+            }
+            ui.set_direct_available(state.realtime.is_some());
+            if let Some(x) = state.realtime {
+                ui.set_direct_monitor(x);
+            }
+            ui.set_agc_available(state.auto_gain.is_some());
+            if let Some(x) = state.auto_gain {
+                ui.set_auto_gain(x);
+            }
+            ui.set_routing_available(
+                state.monitor_mute.is_some() && state.route_mic.is_some() && state.route_pc.is_some(),
+            );
+            if let Some(x) = state.monitor_mute {
+                ui.set_monitor_muted(x);
+            }
+            if let Some(x) = state.route_mic {
+                ui.set_route_mic(x);
+            }
+            if let Some(x) = state.route_pc {
+                ui.set_route_pc(x);
+            }
+            ui.set_reverb_available(state.reverb.is_some());
+            if let Some(x) = state.reverb {
+                ui.set_reverb(x.into());
+            }
             if let Some(level) = state.noise {
                 ui.set_noise_level(i32::from(level.min(profile.noise_levels)));
             }
             if let Some(voice) = state.voice {
                 ui.set_voice_index(if voice < 2 { 0 } else { i32::from(voice - 1) });
+            }
+            if profile.id == "am9" {
+                ui.set_has_input(state.input_volume.is_some());
+                ui.set_has_headphone(state.headphone_volume.is_some());
+                ui.set_has_mix(state.monitor_mix.is_some());
             }
             if let Some(volume) = state.input_volume {
                 ui.set_input_volume(f32::from(volume));
@@ -462,7 +504,7 @@ impl App {
             }
         }
         // After a reconnect the microphone may be back on a built-in effect.
-        if just_connected && ui.get_light_mode() != 0 && !profile.is_boom_arm() {
+        if just_connected && ui.get_has_custom_light() && ui.get_light_mode() != 0 && !profile.is_boom_arm() {
             ui.invoke_light_config_changed();
         }
         if let Some((channel, points)) = state.eq {
@@ -475,52 +517,17 @@ impl App {
         }
     }
 
-    fn populate_extended_plan(&self, ui: &AppWindow) {
-        if i18n::is_russian() {
-            ui.set_diag_extended_summary(
-                "Выполняет безопасные проверки (только чтение) для найденных USB/HID-интерфейсов FIFINE."
-                    .into(),
-            );
-            let will: Vec<SharedString> = [
-                "Проверка открытия HID-интерфейсов и кодов ошибок доступа ОС",
-                "Доступные HID-дескрипторы отчётов и длины input/output/feature",
-                "Чтение состояния и версии прошивки B5 только для подтверждённых профилей",
-                "Для неподтверждённых ревизий (например, A9 01A9) — только список, дескрипторы и открытие",
-            ]
-            .into_iter()
-            .map(Into::into)
-            .collect();
-            let wont: Vec<SharedString> = [
-                "Не меняет настройки микрофона, громкость, эквалайзер и подсветку",
-                "Не переключает режим USB, не делает сброс и не прошивает устройство",
-                "Не открывает запись звука и не захватывает аудио с микрофона",
-                "Не отправляет отчёт сам и не включает серийные номера, имена пользователей или пути",
-            ]
-            .into_iter()
-            .map(Into::into)
-            .collect();
-            ui.set_diag_extended_will(slint::ModelRc::new(slint::VecModel::from(will)));
-            ui.set_diag_extended_wont(slint::ModelRc::new(slint::VecModel::from(wont)));
-            return;
-        }
-        let plan = extended_probe_plan();
-        ui.set_diag_extended_summary(plan.summary.into());
-        let will: Vec<SharedString> = plan.will_check.into_iter().map(Into::into).collect();
-        let wont: Vec<SharedString> = plan.will_not_do.into_iter().map(Into::into).collect();
-        ui.set_diag_extended_will(slint::ModelRc::new(slint::VecModel::from(will)));
-        ui.set_diag_extended_wont(slint::ModelRc::new(slint::VecModel::from(wont)));
-    }
-
     fn diag_mode_label(mode: DiagnosticsMode) -> SharedString {
         match mode {
-            DiagnosticsMode::Standard => tr("Standard", "Обычная").into(),
-            DiagnosticsMode::Extended => tr("Extended", "Расширенная").into(),
+            DiagnosticsMode::Standard => "Standard".into(),
+            DiagnosticsMode::Extended => "Extended".into(),
         }
     }
 
     fn start_diagnostics(&self, ui: &AppWindow, extended: bool) {
         let generation = self.diag_generation.get().wrapping_add(1);
         self.diag_generation.set(generation);
+        ui.set_diag_trace_id(ui.get_diag_trace_id().wrapping_add(1));
         ui.set_diag_running(true);
         ui.set_diag_feedback("".into());
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -533,13 +540,7 @@ impl App {
             .is_err()
         {
             ui.set_diag_running(false);
-            ui.set_diag_feedback(
-                tr(
-                    "Diagnostics worker is unavailable.",
-                    "Служба диагностики недоступна.",
-                )
-                .into(),
-            );
+            ui.set_diag_feedback("Diagnostics worker is unavailable.".into());
             return;
         }
         let _ = std::thread::Builder::new()
@@ -562,13 +563,7 @@ impl App {
         }
         ui.set_diag_running(false);
         let Some(report) = report else {
-            ui.set_diag_feedback(
-                tr(
-                    "Timed out while collecting diagnostics.",
-                    "Истекло время сбора диагностики.",
-                )
-                .into(),
-            );
+            ui.set_diag_feedback("Timed out while collecting diagnostics.".into());
             return;
         };
         ui.set_diag_mode_label(Self::diag_mode_label(report.mode));
@@ -603,6 +598,7 @@ impl App {
                     DeviceStatusKind::Connected | DeviceStatusKind::Detected => 0,
                     DeviceStatusKind::FirmwareLimitation
                     | DeviceStatusKind::UnknownModel
+                    | DeviceStatusKind::ControlNodeMissing
                     | DeviceStatusKind::NoHidInterface
                     | DeviceStatusKind::FilteredOut => 1,
                     DeviceStatusKind::AccessDenied
@@ -621,8 +617,20 @@ impl App {
             .collect();
         ui.set_diag_devices(slint::ModelRc::new(slint::VecModel::from(views)));
 
-        let formatted = format_report(&report);
-        *self.last_diag_text.borrow_mut() = formatted.clone();
+        let mut formatted = format_report(&report);
+        if report.mode == DiagnosticsMode::Extended && self.profile.get().is_am8() && ui.get_device_ready() {
+            let dsp = ui.get_dsp_summary();
+            formatted.push_str("\n[Selected AM8 DSP]\n");
+            formatted.push_str(if dsp.is_empty() {
+                "Not read. Use Studio > Read DSP and repeat Extended Diagnostics."
+            } else {
+                dsp.as_str()
+            });
+            formatted.push('\n');
+        }
+        ui.set_diag_has_a9(
+            report.mode == DiagnosticsMode::Extended && report.devices.iter().any(|d| d.product_id == 0x01a9),
+        );
         *self.last_diag_report.borrow_mut() = Some(report);
         ui.set_diag_report_text(formatted.into());
 
@@ -672,6 +680,13 @@ impl App {
             let mut features = Vec::new();
             if profile.is_am8() {
                 if active.supported {
+                    features.push(if ui.get_dsp_writable() {
+                        "DSP and EQ"
+                    } else {
+                        "DSP inspection in Studio on MI_04"
+                    });
+                }
+                if active.b5_outcome.lighting_allowed() {
                     features.push("RGB lighting");
                 } else {
                     features.push("RGB lighting unavailable on this firmware");
@@ -717,22 +732,14 @@ impl App {
     }
 
     fn copy_diagnostics_report(&self, ui: &AppWindow) {
-        let text = self.last_diag_text.borrow().clone();
+        let text = ui.get_diag_report_text().to_string();
         if text.is_empty() {
             return;
         }
         if self.copy_text_to_clipboard(text) {
-            ui.set_diag_feedback(
-                tr("Report copied to clipboard.", "Отчёт скопирован в буфер обмена.").into(),
-            );
+            ui.set_diag_feedback("Report copied to clipboard.".into());
         } else {
-            ui.set_error_message(
-                tr(
-                    "Could not copy diagnostics report to clipboard.",
-                    "Не удалось скопировать отчёт диагностики в буфер обмена.",
-                )
-                .into(),
-            );
+            ui.set_error_message("Could not copy diagnostics report to clipboard.".into());
         }
     }
 
@@ -924,26 +931,20 @@ impl App {
     }
 
     fn save_diagnostics_report(&self, ui: &AppWindow) {
-        let text = self.last_diag_text.borrow().clone();
+        let text = ui.get_diag_report_text().to_string();
         if text.is_empty() {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
-            .add_filter(tr("Diagnostics report", "Отчёт диагностики"), &["txt"])
+            .add_filter("Diagnostics report", &["txt"])
             .set_file_name("fifine-lite-diagnostics.txt")
             .save_file()
         else {
             return;
         };
         match std::fs::write(path, text) {
-            Ok(()) => ui.set_diag_feedback(tr("Report saved.", "Отчёт сохранён.").into()),
-            Err(_) => ui.set_error_message(
-                tr(
-                    "Could not save diagnostics report.",
-                    "Не удалось сохранить отчёт диагностики.",
-                )
-                .into(),
-            ),
+            Ok(()) => ui.set_diag_feedback("Report saved.".into()),
+            Err(_) => ui.set_error_message("Could not save diagnostics report.".into()),
         }
     }
 
@@ -971,6 +972,7 @@ impl App {
                 {
                     let mut editor = self.editor.lock().unwrap();
                     editor.forget_device();
+                    editor.device_key = device.key.clone();
                     if device.supported && device.profile.has_eq {
                         let channel = editor.channel;
                         editor.begin_waiting(channel, Instant::now());
@@ -979,6 +981,12 @@ impl App {
                 self.show_profile(&ui, device.profile);
                 if let Some([a, b, c]) = device.b5 {
                     ui.set_firmware(format!("B5 {a}.{b}.{c}").into());
+                }
+                if device.profile.is_am8() && device.b5 != Some([0, 7, 4]) && device.supported {
+                    ui.set_has_custom_light(false);
+                    if matches!(ui.get_page(), 0..=2) {
+                        ui.set_page(5);
+                    }
                 }
                 if !device.supported {
                     ui.set_experimental(false);
@@ -993,7 +1001,48 @@ impl App {
                 }
             }
             DeviceEvent::State(state) => self.on_state(&ui, state),
+            DeviceEvent::Dsp(key, result) => {
+                if self.active_device.borrow().as_ref().is_none_or(|d| d.key != key) {
+                    return;
+                }
+                ui.set_dsp_busy(false);
+                match result {
+                    Ok(v) => {
+                        ui.set_dsp_summary(v.summary.into());
+                        ui.set_dsp_writable(v.writable);
+                        ui.set_dsp_changed(v.changed);
+                        ui.set_dsp_gain(v.gain as f32 / 100.);
+                        ui.set_dsp_preamp(v.preamp as f32 / 256.);
+                        ui.set_dsp_threshold(v.threshold as f32 / 100.);
+                        ui.set_dsp_gate(v.gate);
+                        ui.set_dsp_mono(v.mono);
+                        ui.set_dsp_muted(v.muted);
+                        ui.set_has_eq(v.writable);
+                        ui.set_error_message("".into());
+                        if v.writable {
+                            let mut editor = self.editor.lock().unwrap();
+                            editor.receive_device(fifine_lite::protocol::EqChannel::Microphone, v.mic);
+                            editor.receive_device(fifine_lite::protocol::EqChannel::Output, v.phones);
+                            eq_ui::refresh(&ui, &editor);
+                        }
+                    }
+                    Err(why) => {
+                        ui.set_dsp_summary(why.clone().into());
+                        ui.set_error_message(why.into());
+                        ui.set_has_eq(false);
+                        ui.set_eq_ready(false);
+                        ui.set_dsp_writable(false);
+                        if ui.get_page() == 1 {
+                            ui.set_page(5);
+                        }
+                    }
+                }
+            }
             DeviceEvent::Disconnected(problem) => {
+                self.level.audition.clear();
+                ui.set_dsp_writable(false);
+                ui.set_dsp_busy(false);
+                ui.set_dsp_summary("".into());
                 *self.active_device.borrow_mut() = None;
                 ui.set_firmware("".into());
                 ui.set_device_ready(false);
@@ -1013,7 +1062,6 @@ impl App {
         let _ = slint::select_bundled_translation(if russian { "ru" } else { "en" });
         self.show_effect_names(ui);
         self.refresh_audio_inputs(ui, false);
-        self.populate_extended_plan(ui);
         let diag_mode = self
             .last_diag_report
             .borrow()
@@ -1079,7 +1127,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ui.set_ring_colors(slint::ModelRc::from(app.ring.clone()));
     app.show_profile(&ui, app.profile.get());
-    app.populate_extended_plan(&ui);
     wire_settings(&ui, &app);
     wire_diagnostics(&ui, &app);
     wire_updates(&ui, &app);
@@ -1088,10 +1135,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _window_timers = wire_window_lifecycle(&ui, &app, instance);
     app.apply_language(&ui);
     apply_preview(&ui, &app);
-    if let Some(arm) = profile::by_id(BM88_PRO_ID) {
-        let mode = app.settings.borrow().light(BM88_PRO_ID).mode(arm);
+    for arm in PROFILES.iter().filter(|p| p.is_boom_arm()) {
+        let mode = app.settings.borrow().light(arm.id).mode(arm);
         if mode.is_some() {
-            let _ = app.writer.send(WriteCommand::BoomArmLight(mode));
+            let _ = app.writer.send(WriteCommand::BoomArmLight(arm.id, mode));
         }
     }
 
@@ -1147,6 +1194,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Mixer controls, microphone picker, factory reset.
 fn wire_settings(ui: &AppWindow, app: &Rc<App>) {
     let state = app.clone();
+    ui.on_clip_action(move |op, slot| {
+        let clip = &state.level.audition;
+        match op.as_str() {
+            "record" if !PREVIEW.load(Ordering::Relaxed) => clip.record(slot as u8),
+            "play" => clip.play(slot as u8),
+            "stop" => clip.stop(),
+            "clear" => clip.clear(),
+            _ => {}
+        }
+    });
+    let state = app.clone();
+    ui.on_dsp_action(move |op| {
+        use fifine_lite::dsp::Action;
+        let Some(ui) = state.ui.upgrade() else { return };
+        if ui.get_dsp_busy() || !ui.get_device_ready() || PREVIEW.load(Ordering::Relaxed) {
+            return;
+        }
+        let active = state.active_device.borrow();
+        let Some(device) = active.as_ref().filter(|d| d.profile.is_am8()) else {
+            return;
+        };
+        let action = match op.as_str() {
+            "read" => Action::Inspect,
+            "restore" if ui.get_dsp_writable() => Action::Restore,
+            "apply" if ui.get_dsp_writable() => Action::Apply {
+                gain: (ui.get_dsp_gain() * 100.).round() as i16,
+                mute: ui.get_dsp_muted(),
+                threshold: (ui.get_dsp_threshold() * 100.).round() as i16,
+                gate: ui.get_dsp_gate(),
+                mono: ui.get_dsp_mono(),
+                preamp: (ui.get_dsp_preamp() * 256.).round() as i16,
+            },
+            _ => return,
+        };
+        if !matches!(action, Action::Apply { .. }) {
+            state.editor.lock().unwrap().forget_device();
+            ui.set_eq_ready(false);
+            ui.set_has_eq(false);
+        }
+        ui.set_dsp_busy(true);
+        state.send(WriteCommand::Dsp(device.key.clone(), action));
+    });
+    let state = app.clone();
     ui.on_setting_changed(move |name, value| {
         let Some(ui) = state.ui.upgrade() else { return };
         let Ok(value) = u8::try_from(value) else { return };
@@ -1159,6 +1249,12 @@ fn wire_settings(ui: &AppWindow, app: &Rc<App>) {
             "input-volume" => Setting::InputVolume,
             "headphone-volume" => Setting::HeadphoneVolume,
             "monitor-mix" => Setting::MonitorMix,
+            "realtime" => Setting::Realtime,
+            "agc" => Setting::AutoGain,
+            "monitor-mute" => Setting::MonitorMute,
+            "reverb" => Setting::Reverb,
+            "route-mic" => Setting::RouteMic,
+            "route-pc" => Setting::RoutePc,
             "pickup" => Setting::Pickup,
             "low-cut" => Setting::LowCut,
             "mid-boost" => Setting::MidBoost,
@@ -1214,9 +1310,36 @@ fn wire_settings(ui: &AppWindow, app: &Rc<App>) {
 /// Built-in English-only Diagnostics screen and connected device technical card.
 fn wire_diagnostics(ui: &AppWindow, app: &Rc<App>) {
     let state = app.clone();
+    ui.on_diag_a9_trace(move || {
+        let Some(ui) = state.ui.upgrade() else { return };
+        if !ui.get_diag_has_a9() || ui.get_diag_running() {
+            return;
+        }
+        let id = ui.get_diag_trace_id().wrapping_add(1);
+        ui.set_diag_trace_id(id);
+        ui.set_diag_running(true);
+        ui.set_diag_feedback("Opening A9…".into());
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let trace = diagnostics::a9::observe(|prompt| {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if ui.get_diag_trace_id() == id {
+                        ui.set_diag_feedback(prompt.into());
+                    }
+                });
+            });
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if ui.get_diag_trace_id() == id {
+                    ui.set_diag_report_text((ui.get_diag_report_text().to_string() + &trace).into());
+                    ui.set_diag_feedback("A9 trace added.".into());
+                    ui.set_diag_running(false);
+                }
+            });
+        });
+    });
+    let state = app.clone();
     ui.on_diag_open(move || {
         let Some(ui) = state.ui.upgrade() else { return };
-        state.populate_extended_plan(&ui);
         ui.set_page(4);
         state.start_diagnostics(&ui, false);
     });
@@ -1235,9 +1358,7 @@ fn wire_diagnostics(ui: &AppWindow, app: &Rc<App>) {
         let _ = state.writer.send(WriteCommand::RetryConnection);
         if ui.get_page() == 4 {
             ui.set_diag_running(true);
-            ui.set_diag_feedback(
-                tr("Retrying connection…", "Повторная попытка подключения…").into(),
-            );
+            ui.set_diag_feedback("Retrying connection…".into());
             let delayed = state.clone();
             retry_refresh_timer.start(
                 slint::TimerMode::SingleShot,
@@ -1562,6 +1683,18 @@ fn wire_tick(app: &Rc<App>) -> slint::Timer {
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
         let Some(ui) = state.ui.upgrade() else { return };
         let on_screen = ui.window().is_visible() && !ui.window().is_minimized();
+        let clips=&state.level.audition;
+        if !on_screen || ui.get_page()!=5 || !ui.get_device_ready(){ clips.stop(); }
+        if let Some(d)=clips.display(){
+            let [a,b]=d.bars;
+            ui.set_bars_a(slint::ModelRc::new(slint::VecModel::from(a)));
+            ui.set_bars_b(slint::ModelRc::new(slint::VecModel::from(b)));
+            ui.set_clip_a(d.times[0]);
+            ui.set_clip_b(d.times[1]);
+            ui.set_recording(d.recording.into());
+            ui.set_playing(d.playing.into());
+            ui.set_clip_error(d.error);
+        }
         let wanted = on_screen
             && ui.get_page() == 0
             && ui.get_device_ready()
@@ -1689,10 +1822,10 @@ fn wire_lighting(ui: &AppWindow, app: &Rc<App>) {
         let was = previous_mode.replace(ui.get_light_mode());
         let suppress_pattern = state.suppress_pattern_restore.replace(false);
         if profile.is_boom_arm() {
-            let _ = state.writer.send(WriteCommand::BoomArmLight(mode));
+            let _ = state.writer.send(WriteCommand::BoomArmLight(profile.id, mode));
             return;
         }
-        let usable = ui.get_light_on() && ui.get_device_ready() && profile.leds > 0;
+        let usable = ui.get_has_custom_light() && ui.get_light_on() && ui.get_device_ready() && profile.leds > 0;
         match mode {
             None => {
                 state.send(WriteCommand::Light(None));
@@ -1827,6 +1960,80 @@ mod ui_tests {
     }
 
     #[test]
+    fn studio_dsp_stays_locked_until_inspection_and_resets_on_disconnect() {
+        let _guard = lock_ui_test();
+        app_settings::READ_ONLY.store(true, Ordering::Relaxed);
+        let ui = AppWindow::new().unwrap();
+        let (writer, receiver) = mpsc::channel();
+        let settings = AppSettings {
+            last_model: "am8".into(),
+            language: Language::English,
+            ..Default::default()
+        };
+        let app = Rc::new(App::new(&ui, writer, settings, LevelMonitor::spawn()).unwrap());
+        wire_settings(&ui, &app);
+        let info = DeviceInfo {
+            key: "am8-usb".into(),
+            product_id: 0xa010,
+            profile: profile::by_id("am8").unwrap(),
+            supported: true,
+            b5: Some([0, 7, 3]),
+            b5_outcome: B5ProbeOutcome::UnsupportedVersion {
+                version: [0, 7, 3],
+                build: [2, 43, 2, 2, 23, 2],
+            },
+        };
+        app.on_device_event(DeviceEvent::Connected(info.clone()));
+        app.on_device_event(DeviceEvent::State(DeviceState::default()));
+        assert_eq!(ui.get_page(), 5);
+        assert!(!ui.get_has_custom_light());
+        ui.invoke_dsp_action("apply".into());
+        ui.invoke_dsp_action("read".into());
+        assert!(ui.get_dsp_busy());
+        let actions: Vec<_> = receiver
+            .try_iter()
+            .filter(|cmd| matches!(cmd, WriteCommand::Dsp(..)))
+            .collect();
+        assert!(matches!(&actions[..], [WriteCommand::Dsp(k, fifine_lite::dsp::Action::Inspect)] if k=="am8-usb"));
+        let view = fifine_lite::dsp::View {
+            gain: 300,
+            threshold: -4800,
+            writable: true,
+            gate: true,
+            summary: "B5 0.7.3 · Library 2.43.2 · Engine 2.23.2 · DSP 2931 bytes · matched · experimental".into(),
+            ..Default::default()
+        };
+        app.on_device_event(DeviceEvent::Dsp("other".into(), Ok(view.clone())));
+        assert!(ui.get_dsp_busy() && !ui.get_dsp_writable());
+        app.on_device_event(DeviceEvent::Dsp(info.key, Ok(view)));
+        assert!(ui.get_eq_ready() && ui.get_dsp_writable());
+        assert_eq!(ui.get_dsp_gain(), 3.);
+        if let Some(dir) = std::env::var_os("FIFINE_TEST_RENDER_DIR") {
+            ui.window().set_size(slint::PhysicalSize::new(960, 660));
+            ui.show().unwrap();
+            let render = |name| {
+                let pixels = ui.window().take_snapshot().unwrap();
+                std::fs::write(std::path::Path::new(&dir).join(name), pixels.as_bytes()).unwrap();
+            };
+            let _ = slint::select_bundled_translation("en");
+            render("studio-en.rgba");
+            let _ = slint::select_bundled_translation("ru");
+            render("studio-ru.rgba");
+            ui.set_page(4);
+            ui.set_diag_has_a9(true);
+            ui.set_diag_feedback(
+                "2 / 5   Press mute   (3 s)"
+                    .into(),
+            );
+            render("diagnostics.rgba");
+            let _ = slint::select_bundled_translation("en");
+            ui.hide().unwrap();
+        }
+        app.on_device_event(DeviceEvent::Disconnected(Problem::NotFound));
+        assert!(!ui.get_dsp_writable() && !ui.get_eq_ready());
+    }
+
+    #[test]
     fn unsupported_am8_status_clears_on_unplug_and_supported_connection() {
         let _guard = lock_ui_test();
         let ui = AppWindow::new().unwrap();
@@ -1952,12 +2159,12 @@ mod ui_tests {
         let cmds: Vec<WriteCommand> = receiver.try_iter().collect();
         assert!(cmds.iter().any(|c| matches!(c, WriteCommand::RunDiagnostics { extended: false, .. })));
 
-        // Deliver a passive diagnostics report: UI mode label is localized while report text stays English ASCII.
+        // Both the diagnostics UI and the report stay in English.
         let report = diagnostics::collect_standard();
         let generation = app.diag_generation.get();
         app.apply_diagnostics_report(&ui, generation, Some(report));
         assert!(!ui.get_diag_running());
-        assert_eq!(ui.get_diag_mode_label(), "Обычная");
+        assert_eq!(ui.get_diag_mode_label(), "Standard");
         assert!(ui.get_diag_report_text().as_str().is_ascii());
         assert!(ui.get_diag_system_summary().as_str().is_ascii());
 

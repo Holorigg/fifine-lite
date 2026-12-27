@@ -257,6 +257,9 @@ mod live {
                         class_label,
                         driver_label: service_label,
                         has_hid_child,
+                        endpoints: None,
+                        usbfs: None,
+                        usbfs_open: OpenOutcome::NotTested,
                     });
                 }
             }
@@ -334,12 +337,9 @@ mod live {
                 if target_device.bcd_device.is_none() {
                     target_device.bcd_device = ids.bcd_device.or(hid_attr_bcd);
                 }
-                if target_device.manufacturer.is_none()
-                    || target_device.manufacturer.as_deref().is_some_and(is_generic_windows_mfg)
-                {
-                    if let Some(m) = hid_mfg {
-                        target_device.manufacturer = Some(m);
-                    }
+                // SPDRP_MFG may be a localized driver label. Prefer the actual HID string.
+                if let Some(m) = hid_mfg.filter(|m| !is_generic_windows_mfg(m)) {
+                    target_device.manufacturer = Some(m);
                 }
                 if let Some(p) = hid_prod {
                     target_device.product = Some(p);
@@ -423,7 +423,7 @@ mod live {
             let mut caps: HIDP_CAPS = unsafe { std::mem::zeroed() };
             let status = unsafe { HidP_GetCaps(preparsed, &mut caps) };
             let snapshot = if status == HIDP_STATUS_SUCCESS {
-                let report_ids = collect_windows_report_ids(preparsed, &caps);
+                let (report_ids, fields) = collect_windows_report_ids(preparsed, &caps);
                 Some(HidCapsSnapshot {
                     usage_page: caps.UsagePage,
                     usage: caps.Usage,
@@ -432,6 +432,7 @@ mod live {
                         output: Some(caps.OutputReportByteLength),
                         feature: Some(caps.FeatureReportByteLength),
                         report_ids,
+                        fields,
                         unit: LengthUnit::BytesIncludingReportId,
                     },
                 })
@@ -452,47 +453,87 @@ mod live {
         (caps_snapshot, mfg, prod, attr_pid, attr_bcd)
     }
 
-    fn collect_windows_report_ids(preparsed: PHIDP_PREPARSED_DATA, caps: &HIDP_CAPS) -> ReportIdInfo {
+    fn collect_windows_report_ids(preparsed: PHIDP_PREPARSED_DATA, caps: &HIDP_CAPS) -> (ReportIdInfo, Vec<String>) {
         let mut ids = BTreeSet::new();
         let mut queried_any = false;
 
-        let inspect_type = |report_type: i32,
-                            btn_count: u16,
-                            val_count: u16,
-                            ids: &mut BTreeSet<u8>,
-                            queried_any: &mut bool| {
-            if btn_count > 0 {
-                let mut len = btn_count;
-                let mut buf: Vec<HIDP_BUTTON_CAPS> =
-                    vec![unsafe { std::mem::zeroed() }; usize::from(len)];
-                if unsafe {
-                    HidP_GetButtonCaps(report_type, buf.as_mut_ptr(), &mut len, preparsed)
-                } == HIDP_STATUS_SUCCESS
-                {
-                    *queried_any = true;
-                    for cap in &buf[..usize::from(len)] {
-                        if cap.ReportID != 0 {
-                            ids.insert(cap.ReportID);
+        let mut fields = Vec::new();
+        // These are Windows capability records, not reconstructed raw report bytes.
+        macro_rules! field {
+            ($kind:expr, $cap:expr, $type:expr, $details:expr) => {{
+                let cap = $cap;
+                if fields.len() < 128 {
+                    let kind = if $kind == HidP_Input {
+                        "Input"
+                    } else if $kind == HidP_Output {
+                        "Output"
+                    } else {
+                        "Feature"
+                    };
+                    // SAFETY: HidP_Get*Caps selected the union member via IsRange.
+                    let usage = unsafe {
+                        if cap.IsRange != 0 {
+                            let range = cap.Anonymous.Range;
+                            format!("{:04X}-{:04X}", range.UsageMin, range.UsageMax)
+                        } else {
+                            format!("{:04X}", cap.Anonymous.NotRange.Usage)
+                        }
+                    };
+                    fields.push(format!(
+                        "{kind} {} ID=0x{:02X} usage={:04X}:{usage} count={} flags=0x{:04X} link={} {}",
+                        $type, cap.ReportID, cap.UsagePage, cap.ReportCount, cap.BitField, cap.LinkCollection, $details
+                    ));
+                } else if fields.len() == 128 {
+                    fields.push("Further HID fields omitted (limit 128)".into());
+                }
+            }};
+        }
+        let mut inspect_type =
+            |report_type: i32, btn_count: u16, val_count: u16, ids: &mut BTreeSet<u8>, queried_any: &mut bool| {
+                if btn_count > 0 {
+                    let mut len = btn_count;
+                    let mut buf: Vec<HIDP_BUTTON_CAPS> = vec![unsafe { std::mem::zeroed() }; usize::from(len)];
+                    if unsafe { HidP_GetButtonCaps(report_type, buf.as_mut_ptr(), &mut len, preparsed) }
+                        == HIDP_STATUS_SUCCESS
+                    {
+                        *queried_any = true;
+                        for cap in buf.iter().take(usize::from(len)) {
+                            field!(report_type, cap, "button", "");
+                            if cap.ReportID != 0 {
+                                ids.insert(cap.ReportID);
+                            }
                         }
                     }
                 }
-            }
-            if val_count > 0 {
-                let mut len = val_count;
-                let mut buf: Vec<HIDP_VALUE_CAPS> =
-                    vec![unsafe { std::mem::zeroed() }; usize::from(len)];
-                if unsafe { HidP_GetValueCaps(report_type, buf.as_mut_ptr(), &mut len, preparsed) }
-                    == HIDP_STATUS_SUCCESS
-                {
-                    *queried_any = true;
-                    for cap in &buf[..usize::from(len)] {
-                        if cap.ReportID != 0 {
-                            ids.insert(cap.ReportID);
+                if val_count > 0 {
+                    let mut len = val_count;
+                    let mut buf: Vec<HIDP_VALUE_CAPS> = vec![unsafe { std::mem::zeroed() }; usize::from(len)];
+                    if unsafe { HidP_GetValueCaps(report_type, buf.as_mut_ptr(), &mut len, preparsed) }
+                        == HIDP_STATUS_SUCCESS
+                    {
+                        *queried_any = true;
+                        for cap in buf.iter().take(usize::from(len)) {
+                            field!(
+                                report_type,
+                                cap,
+                                "value",
+                                format!(
+                                    "bits={} logical={}..{} physical={}..{} units={:#X}",
+                                    cap.BitSize,
+                                    cap.LogicalMin,
+                                    cap.LogicalMax,
+                                    cap.PhysicalMin,
+                                    cap.PhysicalMax,
+                                    cap.Units
+                                )
+                            );
+                            if cap.ReportID != 0 {
+                                ids.insert(cap.ReportID);
+                            }
                         }
                     }
                 }
-            }
-        };
+            };
 
         inspect_type(
             HidP_Input,
@@ -516,13 +557,14 @@ mod live {
             &mut queried_any,
         );
 
-        if !queried_any {
+        let info = if !queried_any {
             ReportIdInfo::Unknown
         } else if ids.is_empty() {
             ReportIdInfo::None
         } else {
             ReportIdInfo::Present(ids.into_iter().collect())
-        }
+        };
+        (info, fields)
     }
 
     fn read_hid_string(
@@ -746,7 +788,10 @@ mod live {
 
     fn is_generic_windows_mfg(value: &str) -> bool {
         let lower = value.to_ascii_lowercase();
-        lower.starts_with("(standard ") || lower == "generic" || lower == "microsoft"
+        lower.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "usb"
+            || lower.starts_with("(standard ")
+            || lower == "generic"
+            || lower == "microsoft"
     }
 
     fn device_interface_detail(

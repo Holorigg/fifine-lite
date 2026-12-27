@@ -11,6 +11,12 @@ pub enum Setting {
     Mute,
     Noise,
     Voice,
+    Realtime,
+    AutoGain,
+    MonitorMute,
+    Reverb,
+    RouteMic,
+    RoutePc,
     InputVolume,
     HeadphoneVolume,
     MonitorMix,
@@ -28,6 +34,8 @@ impl Setting {
             Setting::Mute => codes.mute,
             Setting::Noise => codes.noise,
             Setting::Voice => codes.voice,
+            Setting::Realtime => codes.realtime,
+            Setting::AutoGain | Setting::MonitorMute | Setting::Reverb | Setting::RouteMic | Setting::RoutePc => None,
             Setting::InputVolume => codes.input_volume,
             Setting::HeadphoneVolume => codes.headphone_volume,
             Setting::MonitorMix => codes.monitor_mix,
@@ -41,6 +49,27 @@ impl Setting {
 /// Report ID precedes the payload, matching Genie's configData().
 pub fn setting_report(code: u8, value: u8) -> Vec<u8> {
     vec![0, 0xa5, 0x5a, 0xfe, 0x02, code, value, 0x16]
+}
+
+/// Only AM68 uses this command family in Lite.
+pub fn am68_extra(setting: Setting, value: u8) -> Option<Vec<u8>> {
+    match setting {
+        Setting::AutoGain if value <= 1 => Some(setting_report(0x1c, value)),
+        Setting::MonitorMute if value <= 1 => Some(setting_report(8, value)),
+        Setting::Reverb if value <= 10 => Some(vec![0, 0xa5, 0x5a, 0xfe, 3, 20, u8::from(value > 0), value, 0x16]),
+        Setting::RouteMic | Setting::RoutePc if value <= 1 => Some(vec![
+            0,
+            0xa5,
+            0x5a,
+            0xfe,
+            3,
+            19,
+            u8::from(setting == Setting::RoutePc),
+            value,
+            0x16,
+        ]),
+        _ => None,
+    }
 }
 
 /// Factory reset.
@@ -83,21 +112,24 @@ pub fn frame_report_with_format(frame: &Frame, leds: usize, format: FrameFormat)
     bytes
 }
 
-/// BM88 Pro takes a single 111-byte RGB frame as two 64-byte payloads, each
-/// prefixed with report ID zero. The second report is padded with zeros.
-pub fn boom_arm_reports(frame: &Frame) -> [[u8; 65]; 2] {
-    let mut payload = [0; 2 + 3 * BM88_PRO_LEDS + 1];
-    payload[0] = 0x41;
-    payload[1] = BM88_PRO_LEDS as u8;
-    let (colors, terminator) = payload[2..].split_at_mut(3 * BM88_PRO_LEDS);
-    colors.copy_from_slice(frame[..BM88_PRO_LEDS].as_flattened());
-    terminator[0] = 1;
-
-    let mut reports = [[0; 65]; 2];
-    for (report, chunk) in reports.iter_mut().zip(payload.chunks(64)) {
-        report[1..][..chunk.len()].copy_from_slice(chunk);
+/// Keep the entire RGB frame together. Only the leading byte of each host
+/// buffer is a report ID. The payload is continuous across 64-byte boundaries.
+pub fn arm_reports(frame: &Frame, leds: usize) -> impl Iterator<Item = [u8; 65]> {
+    assert!(matches!(leds, 32 | 36 | 48));
+    let mut reports = [[0u8; 65]; 3];
+    let payload = [0x41, leds as u8]
+        .into_iter()
+        .chain(frame[..leds].as_flattened().iter().copied())
+        .chain([1]);
+    for (i, b) in payload.enumerate() {
+        reports[i / 64][1 + i % 64] = b;
     }
-    reports
+    reports.into_iter().take((3 * leds + 3).div_ceil(64))
+}
+
+pub fn boom_arm_reports(frame: &Frame) -> [[u8; 65]; 2] {
+    let mut reports = arm_reports(frame, BM88_PRO_LEDS);
+    [reports.next().unwrap(), reports.next().unwrap()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -122,6 +154,13 @@ pub struct DeviceState {
     pub mic_mute: Option<bool>,
     pub noise: Option<u8>,
     pub voice: Option<u8>,
+    pub realtime: Option<bool>,
+    pub auto_gain: Option<bool>,
+    pub monitor_mute: Option<bool>,
+    pub reverb: Option<u8>,
+    pub route_mic: Option<bool>,
+    pub route_pc: Option<bool>,
+    pub revision: Option<u8>,
     pub input_volume: Option<u8>,
     pub headphone_volume: Option<u8>,
     pub monitor_mix: Option<u8>,
@@ -138,10 +177,21 @@ pub fn parse_input_report(bytes: &[u8], layout: &Layout, has_eq: bool) -> Result
     if bytes.len() < 118 || bytes[..3] != [0xa5, 0x5a, 0xfe] {
         return Err("invalid report header or length");
     }
-    let led_count = bytes[layout.led_count_at] as usize;
-    let eq_channel_at = layout.led_count_at + 1 + 3 * led_count;
+    // AM9 v2 uses index 11 for EQ mode and 15 for the LED block.
+    // Accept the older packed layout when no such 12-zone block is present.
+    let len = bytes[3] as usize;
+    let end = 4 + len;
+    let framed = bytes.get(end) == Some(&0x16);
+    if framed && len < 113 {
+        return Err("not a state report");
+    }
+    let am9 = layout.led_count_at == 11;
+    let am9_v2 = am9 && (bytes[15] == 12 || (framed && bytes[15] == 0 && end > 149 && bytes[11] < 12));
+    let led_at = if am9_v2 { 15 } else { layout.led_count_at };
+    let led_count = bytes[led_at] as usize;
+    let eq_channel_at = led_at + 1 + 3 * led_count;
     let eq_start = eq_channel_at + 1;
-    if eq_start + 100 >= bytes.len() {
+    if eq_start + 100 >= bytes.len() || (framed && eq_start + 100 > end) {
         return Err("report truncated after LED data");
     }
     let read = |field: Option<Field>| -> Option<u8> {
@@ -151,7 +201,7 @@ pub fn parse_input_report(bytes: &[u8], layout: &Layout, has_eq: bool) -> Result
             Field::AfterLeds(index) if led_count == 0 => index.checked_sub(3 * MIC_MAX_LEDS)?,
             Field::AfterLeds(index) => index,
         };
-        bytes.get(index).copied()
+        bytes.get(index).copied().filter(|_| !framed || index < end)
     };
     let flag = |field| read(field).map(|value| value != 0);
     let eq = if has_eq {
@@ -177,19 +227,65 @@ pub fn parse_input_report(bytes: &[u8], layout: &Layout, has_eq: bool) -> Result
     } else {
         None
     };
+    let mut extra = DeviceState::default();
+    let flag_value = |v: u8| (v <= 1).then_some(v == 1);
+    if am9_v2 {
+        // Genie 2 removes a 36-byte LED block before reading switch byte 149.
+        let at = 149 + led_count * 3;
+        if framed && at + 1 < end {
+            extra.revision = Some(bytes[end - 1]).filter(|v| (1..=200).contains(v));
+        }
+    } else if layout.am68 {
+        // The trailer follows the 100-byte EQ. Its position depends on the LED block.
+        let tail = eq_start + 100;
+        let item = |n: usize| bytes.get(tail + n).copied().filter(|_| framed && tail + n < end);
+        extra.route_mic = item(2).and_then(flag_value);
+        extra.route_pc = item(3).and_then(flag_value);
+        extra.reverb = match (item(4), item(5)) {
+            (Some(0), _) => Some(0),
+            (Some(1), Some(v @ 1..=10)) => Some(v),
+            _ => None,
+        };
+        extra.monitor_mute = item(6).and_then(flag_value);
+        if framed && len >= 139 {
+            let at = if len > 170 { 179 } else { end - 1 };
+            if at < end && at >= tail + 8 {
+                extra.auto_gain = flag_value(bytes[at]);
+                extra.revision = Some(bytes[at - 1]);
+            }
+        }
+    } else if framed && eq_start + 101 < end && layout.led_count_at == 15 {
+        extra.revision = Some(bytes[end - 1]).filter(|v| (1..=200).contains(v));
+    }
+    // A9 v2 puts the light switch and pickup pattern at the end of the body.
+    let a9_tail = layout.led_count_at == 13 && framed && len >= 113;
+    let has_levels = !am9 || am9_v2;
+    let light = if a9_tail {
+        flag_value(bytes[end - 2])
+    } else if am9_v2 && framed && 149 + led_count * 3 < end {
+        flag_value(bytes[149 + led_count * 3])
+    } else {
+        flag(layout.light_switch)
+    };
     Ok(DeviceState {
-        light_on: flag(layout.light_switch),
+        realtime: read(layout.realtime).and_then(flag_value),
+        light_on: light,
         light_pattern: read(layout.light_pattern),
         mic_mute: flag(layout.mute),
         noise: read(layout.noise),
         voice: read(layout.voice),
-        input_volume: read(layout.input_volume),
-        headphone_volume: read(layout.headphone_volume),
-        monitor_mix: read(layout.monitor_mix),
-        pickup: read(layout.pickup),
+        input_volume: read(layout.input_volume).filter(|_| has_levels),
+        headphone_volume: read(layout.headphone_volume).filter(|_| has_levels),
+        monitor_mix: read(layout.monitor_mix).filter(|_| has_levels),
+        pickup: if a9_tail {
+            Some(bytes[end - 1])
+        } else {
+            read(layout.pickup)
+        },
         low_cut: flag(layout.low_cut),
         mid_boost: flag(layout.mid_boost),
         eq,
+        ..extra
     })
 }
 
@@ -205,7 +301,7 @@ pub fn eq_report(channel: EqChannel, points: &[EqPoint]) -> Result<Vec<u8>, &'st
     });
     for point in points {
         if !(20..=20_000).contains(&point.frequency_hz)
-            || point.filter_type > 6
+            || !crate::genie2::supported(point.filter_type)
             || !point.q.is_finite()
             || !(0.5..=10.0).contains(&point.q)
             || !point.gain_db.is_finite()
@@ -245,7 +341,21 @@ mod tests {
         assert_eq!(&second[48..], &[0; 17]);
         let mut actual = first[3..].to_vec();
         actual.extend_from_slice(&second[1..47]);
-        assert_eq!(actual, frame.as_flattened());
+        assert_eq!(actual, frame[..BM88_PRO_LEDS].as_flattened());
+    }
+
+    #[test]
+    fn all_arm_models_include_last_zone_and_zero_padding() {
+        let frame = std::array::from_fn(|i| [i as u8, 255, 26]);
+        for leds in [32, 36, 48] {
+            let packets = arm_reports(&frame, leds).collect::<Vec<_>>();
+            assert_eq!(packets.len(), if leds == 48 { 3 } else { 2 });
+            let bytes = packets.iter().flat_map(|p| &p[1..]).copied().collect::<Vec<_>>();
+            assert_eq!(&bytes[..2], &[0x41, leds as u8]);
+            assert_eq!(&bytes[2..2 + 3 * leds], frame[..leds].as_flattened());
+            assert_eq!(bytes[2 + 3 * leds], 1);
+            assert!(bytes[3 + 3 * leds..].iter().all(|&b| b == 0));
+        }
     }
     use crate::profile::by_id;
 
@@ -363,6 +473,77 @@ mod tests {
         assert_eq!(state.light_on, Some(true));
         assert_eq!(state.pickup, Some(4));
         assert_eq!(state.input_volume, None);
+    }
+
+    #[test]
+    fn genie2_am9_legacy_colors_are_not_volume_readings() {
+        let mut b = report();
+        b[11] = 12;
+        b[12..15].copy_from_slice(&[196, 30, 10]);
+        let old = parse_input_report(&b, &layout("am9"), true).unwrap();
+        assert_eq!(
+            (old.input_volume, old.monitor_mix, old.headphone_volume),
+            (None, None, None)
+        );
+        b[11] = 2;
+        b[15] = 12;
+        b[12..15].copy_from_slice(&[23, 19, 10]);
+        b[3] = 183;
+        b[10] = 1;
+        b[185..188].copy_from_slice(&[1, 8, 22]);
+        let new = parse_input_report(&b, &layout("am9"), true).unwrap();
+        assert_eq!(
+            (new.input_volume, new.headphone_volume, new.monitor_mix),
+            (Some(23), Some(19), Some(10))
+        );
+        assert_eq!(
+            (new.light_on, new.realtime, new.revision),
+            (Some(true), Some(true), Some(8))
+        );
+    }
+
+    #[test]
+    fn genie2_a9_pickup_is_not_a_firmware_version() {
+        for (len, zones) in [(113, 0), (140, 9)] {
+            let mut b = report();
+            b[3] = len;
+            b[13] = zones;
+            b[11] = 1;
+            let end = 4 + usize::from(len);
+            b[end - 2..=end].copy_from_slice(&[1, 4, 0x16]);
+            let state = parse_input_report(&b[..=end], &layout("a9"), true).unwrap();
+            assert_eq!(state.revision, None);
+            assert_eq!(
+                (state.light_on, state.pickup, state.realtime),
+                (Some(true), Some(4), Some(true))
+            );
+        }
+    }
+
+    #[test]
+    fn genie2_am68_variable_tail_and_command_bounds() {
+        for (len, zones, agc) in [(139, 0, 142), (176, 12, 179)] {
+            let mut b = report();
+            b[3] = len;
+            b[15] = zones;
+            let at = 117 + usize::from(zones) * 3;
+            b[at..at + 7].copy_from_slice(&[1, 2, 1, 0, 1, 8, 1]);
+            b[agc - 1..=agc].copy_from_slice(&[6, 1]);
+            b[4 + usize::from(len)] = 0x16;
+            let s = parse_input_report(&b, &layout("am68"), true).unwrap();
+            assert_eq!((s.noise, s.route_mic, s.route_pc), (Some(2), Some(true), Some(false)));
+            assert_eq!(
+                (s.monitor_mute, s.reverb, s.auto_gain, s.revision),
+                (Some(true), Some(8), Some(true), Some(6))
+            );
+            b[agc] = 5;
+            assert_eq!(parse_input_report(&b, &layout("am68"), true).unwrap().auto_gain, None);
+        }
+        assert_eq!(am68_extra(Setting::AutoGain, 1).unwrap(), setting_report(0x1c, 1));
+        assert_eq!(&am68_extra(Setting::RoutePc, 0).unwrap()[4..], &[3, 19, 1, 0, 22]);
+        assert_eq!(&am68_extra(Setting::Reverb, 8).unwrap()[4..], &[3, 20, 1, 8, 22]);
+        assert_eq!(am68_extra(Setting::Reverb, 11), None);
+        assert_eq!(am68_extra(Setting::MonitorMute, 2), None);
     }
 
     #[test]

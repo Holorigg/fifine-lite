@@ -40,7 +40,12 @@ pub fn technical_card_for_device(device: &UsbDeviceDiagnostic) -> DeviceTechnica
 
     let mut features = Vec::new();
     if let Some(profile) = device.profile() {
-        if profile.is_am8() {
+        if !device.profile_match.is_confirmed_revision() {
+            features.push("Diagnostics only");
+        } else if profile.is_am8() {
+            if device.exchange.b5.version().is_some() {
+                features.push("DSP inspection in Studio on MI_04");
+            }
             if device.exchange.b5.lighting_allowed() {
                 features.push("RGB lighting");
             } else {
@@ -183,6 +188,9 @@ fn write_linux_udev_section(out: &mut String, udev: &LinuxUdevSummary) {
             } else {
                 flags.push("does not cover detected PID");
             }
+            if rule.am8_usb_uaccess {
+                flags.push("AM8 USB device uaccess");
+            }
             if rule.grants_uaccess {
                 flags.push("uaccess");
             }
@@ -245,6 +253,24 @@ fn write_device_section(out: &mut String, device: &UsbDeviceDiagnostic, include_
             })
             .collect();
         let _ = writeln!(out, "USB interfaces: {}", interfaces.join(", "));
+        for iface in &device.usb_interfaces {
+            if let (Some(n), Some(count)) = (iface.interface_number, iface.endpoints) {
+                let _ = writeln!(
+                    out,
+                    "MI_{n:02}: endpoints={count}, driver={}, HID child={}",
+                    iface.driver_label.as_deref().unwrap_or("unbound"),
+                    if iface.has_hid_child { "yes" } else { "no" }
+                );
+            }
+            if let Some(access) = iface.usbfs {
+                let _ = writeln!(
+                    out,
+                    "AM8 MI_04: USB device (usbfs) user rw={}, open/claim/descriptor={}",
+                    access.user_rw.format_english(),
+                    iface.usbfs_open.format_english()
+                );
+            }
+        }
     }
 
     if device.hid_interfaces.is_empty() {
@@ -296,6 +322,42 @@ fn write_device_section(out: &mut String, device: &UsbDeviceDiagnostic, include_
     }
 
     let _ = writeln!(out);
+    if include_b5_build && device.product_id == 0xa010 {
+        if let Some([a, b, c, d, e, f]) = device.exchange.b5.build_bytes() {
+            let _ = writeln!(
+                out,
+                "B5 library: {a}.{b}.{c} | engine: {d}.{e}.{f} (inferred from build bytes)"
+            );
+            let _ = writeln!(
+                out,
+                "RGB allowed: {}. DSP writes require a separate layout check.",
+                if device.exchange.b5.lighting_allowed() {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+        }
+    }
+    if include_b5_build && device.product_id == 0x01a9 {
+        let _ = writeln!(out, "A9 01A9: unconfirmed revision. No Genie control writes or probes.");
+        if device
+            .hid_interfaces
+            .iter()
+            .any(|h| h.usage_page == Some(0x0c) && h.usage == Some(1) && h.report_lengths.output == Some(16))
+        {
+            let _ = writeln!(
+                out,
+                "Consumer Control: 16-byte maximum Output report. Function unknown; not evidence of RGB support."
+            );
+        }
+    }
+    if include_b5_build && device.product_id == 0xa008 {
+        let _ = writeln!(
+            out,
+            "AM8 A008: older USB variant. A010 DSP and lighting commands are not used."
+        );
+    }
     let _ = writeln!(out, "Result: {}", device.result_summary);
     if let Some(hint) = &device.next_step_hint {
         let _ = writeln!(out, "Next step: {hint}");
@@ -343,6 +405,11 @@ fn write_hid_section(
         let _ = writeln!(out, "Report lengths: unknown");
     }
     let _ = writeln!(out, "Report IDs: {}", lengths.report_ids.format_english());
+    if include_b5_build {
+        for field in &lengths.fields {
+            let _ = writeln!(out, "  {field}");
+        }
+    }
     let sources = match (hid.in_system_enum, hid.in_hidapi_enum) {
         (true, true) => "system, hidapi",
         (true, false) => "system only (not listed by hidapi)",

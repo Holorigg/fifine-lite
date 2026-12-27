@@ -2,6 +2,7 @@
 //!
 //! All user-facing diagnostic strings, technical cards, statuses, hints, and exported
 //! reports are strictly in English regardless of the app's UI language.
+pub mod a9;
 pub mod devices;
 pub mod linux;
 pub mod privacy;
@@ -33,35 +34,6 @@ impl DiagnosticsMode {
             DiagnosticsMode::Standard => "standard",
             DiagnosticsMode::Extended => "extended",
         }
-    }
-}
-
-/// Human-readable English disclosure shown before running extended diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtendedProbePlan {
-    pub title: &'static str,
-    pub summary: &'static str,
-    pub will_check: Vec<&'static str>,
-    pub will_not_do: Vec<&'static str>,
-}
-
-/// Returns the fixed English disclosure of what extended diagnostics will and will not do.
-pub fn extended_probe_plan() -> ExtendedProbePlan {
-    ExtendedProbePlan {
-        title: "Extended Diagnostics",
-        summary: "Runs read-only checks on detected FIFINE USB/HID interfaces.",
-        will_check: vec![
-            "HID interface open check and OS access error codes",
-            "Available HID report descriptors and input/output/feature lengths",
-            "Read-only status and B5 firmware identification on confirmed profiles only",
-            "Enumeration, descriptors, and open check only on unconfirmed revisions (such as A9 01A9)",
-        ],
-        will_not_do: vec![
-            "Will not change microphone settings, volume, EQ, or lighting",
-            "Will not switch USB mode, trigger factory reset, or write firmware",
-            "Will not open any audio capture stream or record sound",
-            "Will not send reports automatically or include serial numbers, usernames, or file paths",
-        ],
     }
 }
 
@@ -148,6 +120,8 @@ pub struct ReportLengthInfo {
     pub output: Option<u16>,
     pub feature: Option<u16>,
     pub report_ids: ReportIdInfo,
+    /// Numeric USB/HID metadata only. Rendered in extended mode.
+    pub fields: Vec<String>,
     pub unit: LengthUnit,
 }
 
@@ -213,6 +187,7 @@ pub struct LinuxUdevRuleEntry {
     pub known_rule_name: Option<&'static str>,
     pub matches_vendor: bool,
     pub covers_detected_pids: bool,
+    pub am8_usb_uaccess: bool,
     pub grants_uaccess: bool,
     pub grants_mode_or_group: bool,
     pub shadows_package_rule: bool,
@@ -236,6 +211,9 @@ pub struct UsbInterfaceSummary {
     pub class_label: String,
     pub driver_label: Option<String>,
     pub has_hid_child: bool,
+    pub endpoints: Option<u16>,
+    pub usbfs: Option<LinuxNodeAccess>,
+    pub usbfs_open: OpenOutcome,
 }
 
 /// Diagnostic details for a single HID interface / top-level collection.
@@ -272,6 +250,7 @@ pub enum DeviceStatusKind {
     Detected,
     UnknownModel,
     NoHidInterface,
+    ControlNodeMissing,
     FilteredOut,
     AccessDenied,
     DeviceBusy,
@@ -287,6 +266,7 @@ impl DeviceStatusKind {
             DeviceStatusKind::Detected => "detected",
             DeviceStatusKind::UnknownModel => "unknown model",
             DeviceStatusKind::NoHidInterface => "no HID interface detected",
+            DeviceStatusKind::ControlNodeMissing => "control node not found",
             DeviceStatusKind::FilteredOut => "filtered out by Lite selection rules",
             DeviceStatusKind::AccessDenied => "access denied",
             DeviceStatusKind::DeviceBusy => "device busy",
@@ -565,6 +545,161 @@ mod tests {
     }
 
     #[test]
+    fn packaged_rule_includes_usb_access_for_control_only_am8() {
+        let root = unique_temp_dir("am8-rules");
+        fs::write(
+            root.join(PACKAGE_UDEV_RULE_NAME),
+            include_str!("../../packaging/linux/70-fifine-lite.rules"),
+        )
+        .unwrap();
+        let rules = inspect_udev_rules(
+            &root.join("etc"),
+            &root,
+            &[0xa010, 0x0066, 0x0038],
+            LinuxInstallKind::ArchPackage,
+        );
+        assert!(rules.rules[0].am8_usb_uaccess && rules.rules[0].covers_detected_pids);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fedora_am8_without_control_hidraw_distinguishes_usb_access_from_b5() {
+        let root = unique_temp_dir("am8-fedora");
+        let device = root.join("1-4");
+        let hid = device.join("interface3").join("0003:3142:A010.0001".replace(':', "_"));
+        fs::create_dir_all(hid.join("hidraw/hidraw1")).unwrap();
+        fs::create_dir_all(device.join("interface4")).unwrap();
+        for (f, v) in [
+            ("idVendor", "3142"),
+            ("idProduct", "a010"),
+            ("busnum", "1"),
+            ("devnum", "17"),
+            ("interface3/bInterfaceNumber", "03"),
+            ("interface3/bInterfaceClass", "03"),
+            ("interface4/bInterfaceNumber", "04"),
+            ("interface4/bInterfaceClass", "03"),
+            ("interface4/bNumEndpoints", "00"),
+        ] {
+            fs::write(device.join(f), v).unwrap();
+        }
+        fs::write(hid.join("report_descriptor"), sample_consumer_hid_descriptor()).unwrap();
+        let simulate = |rw, runtime: RuntimeDiagnosticsSnapshot| {
+            let sys = inspect_sysfs_usb_tree(&root, &root, &|p| LinuxNodeAccess {
+                node_present: true,
+                user_rw: if p.ends_with("bus/usb/001/017") {
+                    rw
+                } else {
+                    AccessCheckResult::Allowed
+                },
+                ..Default::default()
+            });
+            assert!(!sys[0].usb_interfaces[1].has_hid_child);
+            assert_eq!(sys[0].hid_interfaces.len(), 1);
+            correlate_diagnostics(
+                DiagnosticsMode::Extended,
+                cachyos_system(),
+                sys,
+                HidApiSnapshot {
+                    available: true,
+                    error: None,
+                    devices: vec![],
+                },
+                None,
+                &runtime,
+                None,
+            )
+        };
+        let denied = simulate(AccessCheckResult::Denied { os_code: Some(13) }, Default::default());
+        assert_eq!(denied.devices[0].status, DeviceStatusKind::AccessDenied);
+        assert!(format_report(&denied).contains("usbfs) user rw=denied (errno 13)"));
+        let missing = simulate(AccessCheckResult::Allowed, Default::default());
+        assert_eq!(missing.devices[0].status, DeviceStatusKind::ControlNodeMissing);
+        assert!(format_report(&missing).contains("MI_04: endpoints=0"));
+        let success = simulate(
+            AccessCheckResult::Allowed,
+            RuntimeDiagnosticsSnapshot {
+                records: vec![RuntimeDeviceRecord {
+                    path_token: opaque_path_token("1-4"),
+                    product_id: 0xa010,
+                    interface_number: 4,
+                    connected: true,
+                    open: OpenOutcome::Success,
+                    b5: B5ProbeOutcome::Verified {
+                        version: [0, 7, 4],
+                        build: [2, 43, 2, 2, 23, 2],
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(success.devices[0].status, DeviceStatusKind::Connected);
+        assert!(format_report(&success).contains("B5 0.7.4"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn issue_5_a9_consumer_output_is_not_genie_control() {
+        let collections = [(11, 5, 2, 0, 2), (12, 1, 16, 16, 1)]
+            .into_iter()
+            .map(|(page, usage, input, output, id)| SystemHidInterface {
+                path_token: None,
+                interface_number: Some(3),
+                usage_page: Some(page),
+                usage: Some(usage),
+                report_lengths: ReportLengthInfo {
+                    input: Some(input),
+                    output: Some(output),
+                    feature: Some(0),
+                    report_ids: ReportIdInfo::Present(vec![id]),
+                    unit: LengthUnit::BytesIncludingReportId,
+                    fields: vec!["sample control".into()],
+                },
+                linux_access: None,
+                open: OpenOutcome::Success,
+            })
+            .collect();
+        let dev = SystemUsbDevice {
+            group_token: 4,
+            vendor_id: 0x3142,
+            product_id: 0x01a9,
+            bcd_device: Some(0x100),
+            manufacturer: None,
+            product: Some("USB Microphone".into()),
+            usb_interfaces: vec![],
+            hid_interfaces: collections,
+        };
+        for mode in [DiagnosticsMode::Extended, DiagnosticsMode::Standard] {
+            let report = correlate_diagnostics(
+                mode,
+                windows_system(),
+                vec![dev.clone()],
+                HidApiSnapshot {
+                    available: true,
+                    error: None,
+                    devices: vec![],
+                },
+                None,
+                &Default::default(),
+                None,
+            );
+            assert!(
+                report.devices[0]
+                    .hid_interfaces
+                    .iter()
+                    .all(|h| !h.selection.is_selected())
+            );
+            let text = format_report(&report);
+            assert!(text.contains("02A9 control protocol is disabled"));
+            assert_eq!(
+                text.contains("16-byte maximum Output"),
+                mode == DiagnosticsMode::Extended
+            );
+            assert_eq!(text.contains("sample control"), mode == DiagnosticsMode::Extended);
+        }
+    }
+
+    #[test]
     fn scenario_issue_5_a9_01a9_without_hid_reports_audio_and_missing_hid_clearly() {
         let sys_usb = vec![SystemUsbDevice {
             group_token: 101,
@@ -579,12 +714,18 @@ mod tests {
                     class_label: "MEDIA".to_owned(),
                     driver_label: Some("usbaudio".to_owned()),
                     has_hid_child: false,
+                    endpoints: None,
+                    usbfs: None,
+                    usbfs_open: OpenOutcome::NotTested,
                 },
                 UsbInterfaceSummary {
                     interface_number: Some(1),
                     class_label: "MEDIA".to_owned(),
                     driver_label: Some("usbaudio".to_owned()),
                     has_hid_child: false,
+                    endpoints: None,
+                    usbfs: None,
+                    usbfs_open: OpenOutcome::NotTested,
                 },
             ],
             hid_interfaces: Vec::new(),
@@ -964,13 +1105,6 @@ mod tests {
         // Switch app UI language to Russian and verify all diagnostics remain strictly English ASCII.
         let previous = crate::i18n::is_russian();
         crate::i18n::set_russian(true);
-
-        let plan = extended_probe_plan();
-        assert!(plan.title.is_ascii());
-        assert!(plan.summary.is_ascii());
-        for line in plan.will_check.iter().chain(plan.will_not_do.iter()) {
-            assert!(line.is_ascii(), "non-ASCII in extended probe plan: {line}");
-        }
 
         let report = correlate_diagnostics(
             DiagnosticsMode::Standard,

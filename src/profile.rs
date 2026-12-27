@@ -14,7 +14,7 @@ pub const USAGE: u16 = 0x55aa;
 pub const MIC_MAX_LEDS: usize = 12;
 pub const BM88_PRO_ID: &str = "bm88pro";
 pub const BM88_PRO_LEDS: usize = 36;
-pub const MAX_LEDS: usize = BM88_PRO_LEDS;
+pub const MAX_LEDS: usize = 48;
 
 /// Position of a one-byte value in the state report (index 0 is the leading A5).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,6 +33,8 @@ pub struct Layout {
     /// Index of the "number of LEDs in this report" byte; LED colours, the EQ channel
     /// and ten EQ bands follow it.
     pub led_count_at: usize,
+    pub realtime: Option<Field>,
+    pub am68: bool,
     pub light_switch: Option<Field>,
     pub light_pattern: Option<Field>,
     pub mute: Option<Field>,
@@ -54,7 +56,7 @@ pub struct Codes {
     pub mute: Option<u8>,
     pub noise: Option<u8>,
     pub voice: Option<u8>,
-    /// Sent after a voice change so the effect is heard live.
+    /// Live monitor control. AM8 Pro keeps its original voice-change sequence.
     pub realtime: Option<u8>,
     pub input_volume: Option<u8>,
     pub headphone_volume: Option<u8>,
@@ -115,7 +117,7 @@ impl FrameFormat {
 
 impl Profile {
     pub fn is_boom_arm(&self) -> bool {
-        self.id == BM88_PRO_ID
+        matches!(self.id, BM88_PRO_ID | "bm66pro" | "bm38")
     }
 
     pub fn is_am8(&self) -> bool {
@@ -129,7 +131,7 @@ impl Profile {
     /// on hardware.
     pub fn frame_format(&self, product_id: u16) -> FrameFormat {
         match (self.id, product_id) {
-            ("am9", _) => FrameFormat {
+            ("am9" | "am68", _) => FrameFormat {
                 color_order: ColorOrder::Bgr,
                 reverse_leds: false,
             },
@@ -159,6 +161,8 @@ const NO_CODES: Codes = Codes {
 };
 
 const NO_LAYOUT: Layout = Layout {
+    realtime: None,
+    am68: false,
     led_count_at: 0,
     light_switch: None,
     light_pattern: None,
@@ -184,9 +188,11 @@ const MODERN_CODES: Codes = Codes {
     ..NO_CODES
 };
 
-/// Commands of the original AM8 and the AM68.
-const LEGACY_CODES: Codes = Codes {
-    light_switch: Some(0x00),
+/// Genie 2 maps AM68 to AMX3. Unlike the legacy profile, 0 selects a preset.
+const AM68_CODES: Codes = Codes {
+    light_switch: Some(0x11),
+    light_pattern: Some(0),
+    voice: Some(4),
     mute: Some(0x01),
     noise: Some(0x12),
     monitor_mix: Some(0x0f),
@@ -227,7 +233,7 @@ impl ProfileMatch {
     }
 }
 
-pub static PROFILES: [Profile; 7] = [
+pub static PROFILES: [Profile; 9] = [
     Profile {
         id: "am8pro",
         name: "AM8 Pro",
@@ -270,13 +276,22 @@ pub static PROFILES: [Profile; 7] = [
         patterns: 12,
         holds_custom_light: false,
         noise_levels: 1,
-        volume_max: 0,
-        mix_max: 0,
+        volume_max: 27,
+        mix_max: 24,
         has_eq: true,
         has_reset: true,
-        codes: MODERN_CODES,
+        codes: Codes {
+            input_volume: Some(13),
+            headphone_volume: Some(14),
+            monitor_mix: Some(15),
+            ..MODERN_CODES
+        },
         layout: Some(Layout {
             led_count_at: 11,
+            realtime: Some(Field::At(10)),
+            input_volume: Some(Field::At(12)),
+            headphone_volume: Some(Field::At(13)),
+            monitor_mix: Some(Field::At(14)),
             light_switch: Some(Field::AfterEq(1)),
             light_pattern: Some(Field::At(4)),
             mute: Some(Field::At(5)),
@@ -301,6 +316,7 @@ pub static PROFILES: [Profile; 7] = [
         codes: Codes { pickup: Some(0x12), ..MODERN_CODES },
         layout: Some(Layout {
             led_count_at: 13,
+            realtime: Some(Field::At(11)),
             light_switch: Some(Field::AfterEq(1)),
             light_pattern: Some(Field::At(4)),
             mute: Some(Field::At(5)),
@@ -359,17 +375,24 @@ pub static PROFILES: [Profile; 7] = [
         product_id: 0x0a68,
         verified: false,
         leds: 12,
-        patterns: 0,
+        patterns: 13,
         holds_custom_light: false,
         noise_levels: 3,
         volume_max: 27,
-        mix_max: 24,
+        mix_max: 30,
         has_eq: true,
         has_reset: true,
-        codes: Codes { input_volume: Some(0x0d), headphone_volume: Some(0x0e), ..LEGACY_CODES },
+        codes: Codes {
+            input_volume: Some(0x0d),
+            headphone_volume: Some(0x0e),
+            ..AM68_CODES
+        },
         layout: Some(Layout {
             led_count_at: 15,
-            light_switch: Some(Field::At(4)),
+            am68: true,
+            light_switch: Some(Field::AfterEq(1)),
+            light_pattern: Some(Field::At(4)),
+            voice: Some(Field::At(9)),
             mute: Some(Field::At(5)),
             noise: Some(Field::AfterLeds(154)),
             input_volume: Some(Field::At(12)),
@@ -384,6 +407,38 @@ pub static PROFILES: [Profile; 7] = [
         product_id: 0x0088,
         verified: false,
         leds: BM88_PRO_LEDS,
+        patterns: 0,
+        holds_custom_light: false,
+        noise_levels: 0,
+        volume_max: 0,
+        mix_max: 0,
+        has_eq: false,
+        has_reset: false,
+        codes: NO_CODES,
+        layout: None,
+    },
+    Profile {
+        id: "bm66pro",
+        name: "BM66 Pro",
+        product_id: 0x0066,
+        verified: false,
+        leds: 32,
+        patterns: 0,
+        holds_custom_light: false,
+        noise_levels: 0,
+        volume_max: 0,
+        mix_max: 0,
+        has_eq: false,
+        has_reset: false,
+        codes: NO_CODES,
+        layout: None,
+    },
+    Profile {
+        id: "bm38",
+        name: "BM38",
+        product_id: 0x0038,
+        verified: false,
+        leds: 48,
         patterns: 0,
         holds_custom_light: false,
         noise_levels: 0,

@@ -1,6 +1,6 @@
 # FIFINE Lite for Linux
 
-The Linux build is compiled on Ubuntu 24.04 for x86-64. It works with X11 or Wayland and uses the same device profiles as the Windows app. Physical USB testing on Linux is still pending.
+The Linux build targets x86-64 desktops. It works with X11 or Wayland and uses the same device profiles as the Windows app. Physical USB testing on Linux is still pending.
 
 ## Install
 
@@ -31,6 +31,14 @@ Run FIFINE Lite as your regular user. The rule grants HID access to the active d
 
 If the device still does not connect, open **Settings → Diagnostics** (or click **Diagnostics** on the connection banner) to inspect `sysfs` USB/HID detection, `hidraw` permissions, and whether a manual `/etc/udev/rules.d/70-fifine-lite.rules` file overrides the packaged `/usr/lib/udev/rules.d/70-fifine-lite.rules` rule.
 
+## Standard AM8 on Fedora, Arch and CachyOS
+
+For 3142:A010, install the **current** rule even if audio and the mute button already work. Check for an older file in /etc/udev/rules.d that overrides the package copy. The new rule also grants the active desktop user access to the AM8 USB device. USB permissions apply to the entire device. Lite claims only interface 4 and never detaches a kernel driver.
+
+If MI_03 is Consumer Control and MI_04 is an unbound HID interface with zero endpoints, Lite can use direct USB control transfers through usbfs. It checks the AM8 report descriptor before requesting B5. An accessible hidraw node for the buttons alone cannot carry these requests.
+
+After reconnecting, select AM8, choose **Retry connection**, then **Extended diagnostics**. Check MI_04 endpoint count, USB user read/write access, the open/claim/descriptor result and B5. A busy interface can indicate another control application is running. Please include the report and whether the LEDs visibly changed. This path still needs testing on physical Linux hardware.
+
 ## Desktop behaviour
 
 - The tray works in desktops with a StatusNotifierItem host, such as KDE Plasma. If your desktop has no tray host, closing the window quits the app. **Start at login** opens a window in that case.
@@ -54,6 +62,8 @@ The release binary also uses the usual X11 or Wayland desktop libraries. For tes
 
 На Arch Linux и CachyOS установите пакет командой `sudo pacman -U ./fifine-lite-*-x86_64.pkg.tar.zst`. Правило udev входит в пакет. После установки переподключите микрофон.
 
-Версия для Linux собрана на Ubuntu 24.04 для x86-64. Установите `.deb` командой выше, переподключите устройство и запустите FIFINE Lite из меню приложений. Для portable-архива правило udev нужно установить один раз вручную. Саму программу запускайте от обычного пользователя. Если устройство не подключается, откройте **Настройки → Diagnostics** (или кнопку **Diagnostics** в баннере), чтобы проверить `sysfs`, права `hidraw` и перекрытие правил в `/etc/udev/rules.d` и `/usr/lib/udev/rules.d`.
+Пакет .deb рассчитан на Ubuntu 24.04 x86-64. Установите `.deb` командой выше, переподключите устройство и запустите FIFINE Lite из меню приложений. Для portable-архива правило udev нужно установить один раз вручную. Саму программу запускайте от обычного пользователя. Если устройство не подключается, откройте **Настройки → Diagnostics** (или кнопку **Diagnostics** в баннере), чтобы проверить `sysfs`, права `hidraw` и перекрытие правил в `/etc/udev/rules.d` и `/usr/lib/udev/rules.d`.
 
 Трей работает в окружениях с поддержкой StatusNotifierItem, например KDE Plasma. Если трея нет, закрытие окна завершает программу. Настройки сохраняются в `$XDG_CONFIG_HOME/fifine-lite/settings.json` или `~/.config/fifine-lite/settings.json`. Для индикатора уровня и голосовой подсветки нужен аудиовход FIFINE, доступный через PipeWire (PulseAudio), PulseAudio или ALSA.
+
+Для AM8 3142:A010 обновите правило udev даже при рабочем звуке. Если на MI_04 нет узла hidraw, программа проверит прямой USB-доступ. Правило даёт активному пользователю доступ к USB-устройству целиком. Lite запрашивает только интерфейс 4 и не отсоединяет системные драйверы. После переподключения нажмите **Retry connection** и запустите **Extended diagnostics**.

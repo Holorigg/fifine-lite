@@ -112,11 +112,16 @@ impl Controls {
                 let channel = editor.channel;
                 let points = editor.points().to_vec();
                 let writer = self.writer.clone();
+                let device_key = editor.device_key.clone();
+                let generation = editor.generation;
+                let shared = self.editor.clone();
                 self.send_timers[usize::from(channel == EqChannel::Microphone)].start(
                     TimerMode::SingleShot,
                     Duration::from_millis(500),
                     move || {
-                        let _ = writer.send(WriteCommand::Eq(channel, points.clone()));
+                        if shared.lock().unwrap().generation == generation {
+                            let _ = writer.send(WriteCommand::Eq(device_key.clone(), channel, points.clone()));
+                        }
                     },
                 );
                 if !editor.locked {
@@ -254,20 +259,74 @@ pub fn wire(ui: &AppWindow, editor: Arc<Mutex<EqEditor>>, writer: Sender<WriteCo
         else {
             return;
         };
-        state.edit(|editor| {
-            let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-            editor.import(&content)
-        });
+        let input = state.editor.lock().unwrap().channel;
+        let parsed = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                let points = fifine_lite::eq::import_genie_json(&text)?;
+                if text.trim_start().starts_with('{') {
+                    let p = fifine_lite::genie2::Preset::parse(&text)?;
+                    if p.channel() != input {
+                        return Err(match p.channel() {
+                            EqChannel::Microphone => tr(
+                                "Select the microphone channel before importing",
+                                "Перед импортом выберите канал микрофона",
+                            ),
+                            EqChannel::Output => tr(
+                                "Select the headphone channel before importing",
+                                "Перед импортом выберите канал наушников",
+                            ),
+                        }
+                        .into());
+                    }
+                }
+                Ok((text, points.len()))
+            });
+        let (content, count) = match parsed {
+            Ok(data) => data,
+            Err(error) => {
+                if let Some(ui) = state.ui.upgrade() {
+                    ui.set_error_message(error.into());
+                }
+                return;
+            }
+        };
+        let target = if input == EqChannel::Microphone {
+            tr("Microphone", "Микрофон")
+        } else {
+            tr("Headphones", "Наушники")
+        };
+        if rfd::MessageDialog::new()
+            .set_title("FIFINE Lite")
+            .set_description(format!(
+                "{target} · {count} {}\n{}",
+                tr("active bands", "активных полос"),
+                tr("Apply this preset?", "Применить пресет?")
+            ))
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show()
+            == rfd::MessageDialogResult::Ok
+        {
+            state.edit(|editor| editor.import(&content));
+        }
     });
     ui.on_eq_export(move || {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("FIFINE EQ", &["txt"])
-            .set_file_name("fifine.txt")
+            .add_filter("Genie 2", &["json"])
+            .add_filter("Genie 1", &["txt"])
+            .set_file_name("fifine.json")
             .save_file()
         else {
             return;
         };
-        let result = export_genie_json(controls.editor.lock().unwrap().points())
+        let result = {
+            let editor = controls.editor.lock().unwrap();
+            if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("txt")) {
+                export_genie_json(editor.points())
+            } else {
+                editor.export_genie2()
+            }
+        }
             .and_then(|json| std::fs::write(path, json).map_err(|error| error.to_string()));
         if let Some(ui) = controls.ui.upgrade() {
             ui.set_error_message(result.err().unwrap_or_default().into());
