@@ -6,13 +6,56 @@ use crate::transport::Transport as HidDevice;
 use sha2::{Digest, Sha256};
 use std::{thread, time::Duration};
 
-const GAIN: u8 = 0x95;
-const GATE: u8 = 0x90;
-const EQ: u8 = 0x99;
-const PHONES: u8 = 0x8d;
-const DAC: u8 = 9;
-const NODES: [u8; 5] = [GAIN, GATE, EQ, PHONES, DAC];
-const GRAPH: &str = "bd9dbe74994cbb96cb2981c6bb340aae5b894409cf290378c6e0201ffc2f131d";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    gain: u8,
+    gate: u8,
+    eq: u8,
+    phones: u8,
+    dac: u8,
+}
+
+impl Layout {
+    const fn nodes(self) -> [u8; 5] {
+        [self.gain, self.gate, self.eq, self.phones, self.dac]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeKind {
+    Gain,
+    Gate,
+    Eq,
+    Phones,
+    Dac,
+}
+
+const KINDS: [NodeKind; 5] = [
+    NodeKind::Gain,
+    NodeKind::Gate,
+    NodeKind::Eq,
+    NodeKind::Phones,
+    NodeKind::Dac,
+];
+
+const LAYOUT_073: Layout = Layout {
+    gain: 0x95,
+    gate: 0x90,
+    eq: 0x99,
+    phones: 0x8d,
+    dac: 9,
+};
+
+const LAYOUT_074: Layout = Layout {
+    gain: 0x97,
+    gate: 0x92,
+    eq: 0x9b,
+    phones: 0x8d,
+    dac: 9,
+};
+
+const GRAPH_073: &str = "bd9dbe74994cbb96cb2981c6bb340aae5b894409cf290378c6e0201ffc2f131d";
+const GRAPH_074: &str = "3108e6f8b00964cf1c95cfd0f6cc2ece95f88ef6ff9ba99cabf5f250f7deea2c";
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug, Clone)]
@@ -72,31 +115,35 @@ trait Port {
 
 impl Port for HidDevice {
     fn query(&self, op: u8, payload: &[u8], seq: Option<u8>) -> Result<Vec<u8>> {
-        self.send_output_report(&packet(op, payload))
-            .map_err(|_| format!("SET_REPORT failed at 0x{op:02X}"))?;
-        for _ in 0..12 {
-            thread::sleep(Duration::from_millis(25));
-            let mut raw = [0; 257];
-            let n = self
-                .get_input_report(&mut raw)
-                .map_err(|_| format!("GET_REPORT failed at 0x{op:02X}"))?;
-            if let Some(b) = reply(&raw[..n], op) {
-                if op == 0x80
-                    && (b.first() != Some(&seq.unwrap_or(0)) || (seq.unwrap_or(0) == 0 && b.get(3) != payload.first()))
-                {
-                    continue;
+        let pkt = packet(op, payload);
+        for _ in 0..3 {
+            self.send_output_report(&pkt)
+                .map_err(|_| format!("SET_REPORT failed at 0x{op:02X}"))?;
+            for _ in 0..6 {
+                thread::sleep(Duration::from_millis(25));
+                let mut raw = [0; 257];
+                let n = self
+                    .get_input_report(&mut raw)
+                    .map_err(|_| format!("GET_REPORT failed at 0x{op:02X}"))?;
+                if let Some(b) = reply(&raw[..n], op) {
+                    if op == 0x80
+                        && (b.first() != Some(&seq.unwrap_or(0))
+                            || (seq.unwrap_or(0) == 0 && b.get(3) != payload.first()))
+                    {
+                        continue;
+                    }
+                    return Ok(b.to_vec());
                 }
-                return Ok(b.to_vec());
             }
         }
         Err(format!("Missing or stale ACP reply at 0x{op:02X}"))
     }
     fn set(&self, op: u8, index: usize, value: i16) -> Result<()> {
         let allowed = match op {
-            GAIN => matches!(index, 1 | 2),
-            GATE => index <= 1,
-            EQ | PHONES => index < 53 && index != 2,
-            DAC => index == 7 && matches!(value, 0 | 2),
+            0x95 | 0x97 => matches!(index, 1 | 2),
+            0x90 | 0x92 => index <= 1,
+            0x99 | 0x9b | 0x8d => index < 53 && index != 2,
+            9 => index == 7 && matches!(value, 0 | 2),
             _ => false,
         };
         if !allowed {
@@ -118,7 +165,7 @@ fn identity(io: &impl Port) -> Result<Vec<u8>> {
     Ok(id)
 }
 
-fn graph(io: &impl Port) -> Result<(usize, bool)> {
+fn graph(io: &impl Port) -> Result<(usize, Option<Layout>)> {
     let mode = io.query(0x80, &[6], None)?;
     if !matches!(mode.as_slice(), [0, 255, 0, 6, _, 0, 1]) || io.query(0xfc, &[], None)? != b"HunXiang" {
         return Err("Unknown DSP mode or device tag".into());
@@ -146,7 +193,15 @@ fn graph(io: &impl Port) -> Result<(usize, bool)> {
         match p.last() {
             Some(0) => {}
             Some(1) if size == data.len() => {
-                return Ok((size, size == 2931 && format!("{:x}", Sha256::digest(&data)) == GRAPH));
+                let digest = format!("{:x}", Sha256::digest(&data));
+                let layout = if size == 2931 && digest == GRAPH_073 {
+                    Some(LAYOUT_073)
+                } else if size == 2997 && digest == GRAPH_074 {
+                    Some(LAYOUT_074)
+                } else {
+                    None
+                };
+                return Ok((size, layout));
             }
             _ => return Err("Incomplete DSP table".into()),
         }
@@ -154,14 +209,13 @@ fn graph(io: &impl Port) -> Result<(usize, bool)> {
     Err("DSP table exceeded 32 packets".into())
 }
 
-fn block(io: &impl Port, op: u8) -> Result<Vec<i16>> {
+fn block(io: &impl Port, op: u8, kind: NodeKind) -> Result<Vec<i16>> {
     let p = io.query(op, &[], None)?;
-    let len = match op {
-        GAIN => 3,
-        GATE => 5,
-        EQ | PHONES => 53,
-        DAC => 14,
-        _ => return Err("Unexpected node".into()),
+    let len = match kind {
+        NodeKind::Gain => 3,
+        NodeKind::Gate => 5,
+        NodeKind::Eq | NodeKind::Phones => 53,
+        NodeKind::Dac => 14,
     };
     if p.len() != 1 + len * 2 || p[0] != 255 {
         return Err(format!("0x{op:02X}: expected {len} words, got {} bytes", p.len()));
@@ -170,11 +224,11 @@ fn block(io: &impl Port, op: u8) -> Result<Vec<i16>> {
         .chunks_exact(2)
         .map(|p| i16::from_le_bytes([p[0], p[1]]))
         .collect();
-    let ok = match op {
-        GAIN => matches!(w[0], 0 | 1) && matches!(w[1], 0 | 1) && (-9000..=2400).contains(&w[2]),
-        GATE => matches!(w[0], 0 | 1) && (-10000..=0).contains(&w[1]),
-        DAC => w[0] == 3 && (0..=8).contains(&w[1]) && (0..=3).contains(&w[2]) && matches!(w[7], 0 | 2),
-        EQ | PHONES => {
+    let ok = match kind {
+        NodeKind::Gain => matches!(w[0], 0 | 1) && matches!(w[1], 0 | 1) && (-9000..=2400).contains(&w[2]),
+        NodeKind::Gate => matches!(w[0], 0 | 1) && (-10000..=0).contains(&w[1]),
+        NodeKind::Dac => w[0] == 3 && (0..=8).contains(&w[1]) && (0..=3).contains(&w[2]) && matches!(w[7], 0 | 2),
+        NodeKind::Eq | NodeKind::Phones => {
             matches!(w[0], 0 | 1)
                 && (-6144..=4608).contains(&w[1])
                 && w[3..].chunks_exact(5).all(|b| {
@@ -186,7 +240,6 @@ fn block(io: &impl Port, op: u8) -> Result<Vec<i16>> {
                             && (-6144..=6144).contains(&b[4]))
                 })
         }
-        _ => false,
     };
     if !ok {
         return Err(format!("Unexpected values in 0x{op:02X}"));
@@ -230,39 +283,60 @@ fn encode_eq(words: &mut [i16], channel: EqChannel, pts: &[EqPoint]) -> Result<(
 }
 
 type Blocks = [Vec<i16>; 5];
-fn blocks(io: &impl Port) -> Result<Blocks> {
+fn blocks(io: &impl Port, layout: Layout) -> Result<Blocks> {
     Ok([
-        block(io, GAIN)?,
-        block(io, GATE)?,
-        block(io, EQ)?,
-        block(io, PHONES)?,
-        block(io, DAC)?,
+        block(io, layout.gain, NodeKind::Gain)?,
+        block(io, layout.gate, NodeKind::Gate)?,
+        block(io, layout.eq, NodeKind::Eq)?,
+        block(io, layout.phones, NodeKind::Phones)?,
+        block(io, layout.dac, NodeKind::Dac)?,
     ])
 }
 
-fn replace(io: &impl Port, op: u8, was: &[i16], next: &[i16]) -> Result<()> {
-    if op == DAC {
+fn replace(io: &impl Port, layout: Layout, op: u8, kind: NodeKind, was: &[i16], next: &[i16]) -> Result<()> {
+    if kind == NodeKind::Dac {
         if was[7] != next[7] {
-            io.set(DAC, 7, next[7])?;
+            io.set(op, 7, next[7])?;
         }
-        if block(io, DAC)?[7] != next[7] {
+        if block(io, op, kind)?[7] != next[7] {
             return Err("Headphone mode did not latch".into());
         }
         return Ok(());
     }
-    let bypass = matches!(op, EQ | PHONES | GATE) && was[0] == 1 && was[1..] != next[1..];
+    let bypass = layout == LAYOUT_073
+        && matches!(kind, NodeKind::Eq | NodeKind::Phones | NodeKind::Gate)
+        && was[0] == 1
+        && was[1..] != next[1..];
+    let enable_first = layout == LAYOUT_074
+        && matches!(kind, NodeKind::Eq | NodeKind::Phones)
+        && was[0] == 0
+        && next[0] == 1;
+    let mut after_enable = None;
     if bypass {
         io.set(op, 0, 0)?;
+    } else if enable_first {
+        // On 0.7.4 / 0.7.6, toggling EQ enable 0 -> 1 resets band parameters to defaults,
+        // so enable first and write every field that differs from the reset state.
+        io.set(op, 0, 1)?;
+        after_enable = Some(block(io, op, kind)?);
     }
+    let base = after_enable.as_deref().unwrap_or(was);
     for i in 1..next.len() {
-        if was[i] != next[i] {
+        if base[i] != next[i] {
             io.set(op, i, next[i])?;
         }
     }
-    if (if bypass { 0 } else { was[0] }) != next[0] {
+    let enabled_now = if bypass {
+        0
+    } else if enable_first {
+        1
+    } else {
+        was[0]
+    };
+    if enabled_now != next[0] {
         io.set(op, 0, next[0])?;
     }
-    if block(io, op)? != next {
+    if block(io, op, kind)? != next {
         return Err(format!("Readback mismatch at 0x{op:02X}"));
     }
     Ok(())
@@ -275,6 +349,7 @@ enum Inspection {
 
 struct Session {
     id: Vec<u8>,
+    layout: Layout,
     initial: Blocks,
     last: Blocks,
     summary: String,
@@ -284,8 +359,13 @@ struct Session {
 impl Session {
     fn inspect(io: &impl Port) -> Result<Inspection> {
         let id = identity(io)?;
-        let (size, known) = graph(io)?;
-        let writable = matches!(id[1..4], [0, 7, 1 | 3]) && known;
+        let (size, matched) = graph(io)?;
+        let layout = match (&id[1..4], matched) {
+            ([0, 7, 1 | 3], Some(l)) if l == LAYOUT_073 => Some(l),
+            ([0, 7, 4 | 6], Some(l)) if l == LAYOUT_074 => Some(l),
+            _ => None,
+        };
+        let writable = layout.is_some();
         let summary = format!(
             "B5 {}.{}.{} · DSP {size} bytes · {}",
             id[1],
@@ -297,14 +377,14 @@ impl Session {
                 "read only"
             }
         );
-        // The 0.7.4 DSP layout differs from older versions. Do not query
-        // individual selectors when the table does not match.
-        if !writable {
+        // Never query individual selectors unless the graph hash and version match a verified layout.
+        let Some(layout) = layout else {
             return Ok(Inspection::ReadOnly(summary));
-        }
-        let initial = blocks(io).map_err(|why| format!("{summary} · {why}"))?;
+        };
+        let initial = blocks(io, layout).map_err(|why| format!("{summary} · {why}"))?;
         Ok(Inspection::Editable(Box::new(Self {
             id,
+            layout,
             last: initial.clone(),
             initial,
             summary,
@@ -333,7 +413,7 @@ impl Session {
         if !self.writable || identity(io)? != self.id {
             return Err("Device changed or read only. Inspect again.".into());
         }
-        let before = blocks(io)?;
+        let before = blocks(io, self.layout)?;
         let restore = matches!(action, Action::Restore);
         if !restore && (before[..4] != self.last[..4] || before[4][7] != self.last[4][7]) {
             return Err("Settings changed outside Lite. Read DSP again before editing.".into());
@@ -374,18 +454,21 @@ impl Session {
             Action::Restore => next = self.initial.clone(),
             Action::Inspect => return Err("Use inspection before editing".into()),
         }
+        let nodes = self.layout.nodes();
         let mut touched = Vec::new();
-        for (i, &node) in NODES.iter().enumerate() {
-            if before[i] == next[i] || (node == DAC && before[i][7] == next[i][7]) {
+        for (i, &node) in nodes.iter().enumerate() {
+            let kind = KINDS[i];
+            if before[i] == next[i] || (kind == NodeKind::Dac && before[i][7] == next[i][7]) {
                 continue;
             }
             touched.push(i);
-            if let Err(why) = replace(io, node, &before[i], &next[i]) {
+            if let Err(why) = replace(io, self.layout, node, kind, &before[i], &next[i]) {
                 let mut recovered = identity(io).ok().as_ref() == Some(&self.id);
                 if recovered {
                     for &j in touched.iter().rev() {
-                        let op = NODES[j];
-                        let result = block(io, op).and_then(|now| replace(io, op, &now, &before[j]));
+                        let op = nodes[j];
+                        let k = KINDS[j];
+                        let result = block(io, op, k).and_then(|now| replace(io, self.layout, op, k, &now, &before[j]));
                         if result.is_err() {
                             recovered = false;
                         }
@@ -470,12 +553,14 @@ mod tests {
                 panic!("unexpected write")
             }
         }
-        for minor in [1, 3, 4, 5] {
+        for minor in [1, 3, 4, 5, 6] {
             assert!(matches!(Session::inspect(&Unknown(minor)), Ok(Inspection::ReadOnly(_))));
         }
     }
 
     struct Fake {
+        id: [u8; 14],
+        layout: Layout,
         values: RefCell<Blocks>,
         writes: Cell<usize>,
         drop_at: usize,
@@ -483,16 +568,16 @@ mod tests {
     impl Port for Fake {
         fn query(&self, op: u8, _: &[u8], _: Option<u8>) -> Result<Vec<u8>> {
             if op == 0 {
-                return Ok(ID.to_vec());
+                return Ok(self.id.to_vec());
             }
-            let i = NODES.iter().position(|&n| n == op).ok_or("node")?;
+            let i = self.layout.nodes().iter().position(|&n| n == op).ok_or("node")?;
             Ok([255]
                 .into_iter()
                 .chain(self.values.borrow()[i].iter().flat_map(|w| w.to_le_bytes()))
                 .collect())
         }
         fn set(&self, op: u8, index: usize, value: i16) -> Result<()> {
-            let i = NODES.iter().position(|&n| n == op).unwrap();
+            let i = self.layout.nodes().iter().position(|&n| n == op).unwrap();
             self.writes.set(self.writes.get() + 1);
             if self.writes.get() != self.drop_at {
                 self.values.borrow_mut()[i][index] = value;
@@ -500,7 +585,7 @@ mod tests {
             Ok(())
         }
     }
-    fn fixture(drop_at: usize) -> (Fake, Session) {
+    fn fixture_for(id: [u8; 14], layout: Layout, drop_at: usize) -> (Fake, Session) {
         let mut initial = [
             vec![1, 0, 600],
             vec![0, -4500, 3, 5, 500],
@@ -511,18 +596,24 @@ mod tests {
         initial[4][0] = 3;
         (
             Fake {
+                id,
+                layout,
                 values: RefCell::new(initial.clone()),
                 writes: Cell::new(0),
                 drop_at,
             },
             Session {
-                id: ID.to_vec(),
+                id: id.to_vec(),
+                layout,
                 last: initial.clone(),
                 initial,
                 summary: String::new(),
                 writable: true,
             },
         )
+    }
+    fn fixture(drop_at: usize) -> (Fake, Session) {
+        fixture_for(ID, LAYOUT_073, drop_at)
     }
     fn change() -> Action {
         Action::Apply {
@@ -539,8 +630,30 @@ mod tests {
         let bytes = packet(0, &ID);
         assert_eq!(reply(&bytes, 0), Some(ID.as_slice()));
         assert_eq!(reply(&bytes[1..], 0), Some(ID.as_slice()));
-        assert_eq!(reply(&bytes, GATE), None);
+        assert_eq!(reply(&bytes, LAYOUT_073.gate), None);
         assert_eq!(reply(&bytes[..18], 0), None);
+    }
+    #[test]
+    fn layout_074_apply_and_restore_uses_shifted_nodes() {
+        for minor in [4, 6] {
+            let mut id = ID;
+            id[3] = minor;
+            let (io, mut s) = fixture_for(id, LAYOUT_074, 0);
+            let v = s.execute(&io, change()).unwrap();
+            assert!(v.muted && v.gate && v.mono && v.changed);
+            let pt = EqPoint {
+                frequency_hz: 120,
+                filter_type: 4,
+                q: 1.0,
+                gain_db: 0.0,
+            };
+            let v2 = s
+                .execute(&io, Action::Equalizer(EqChannel::Microphone, vec![pt.clone()]))
+                .unwrap();
+            assert_eq!(v2.mic, vec![pt]);
+            assert!(!s.execute(&io, Action::Restore).unwrap().changed);
+            assert_eq!(*io.values.borrow(), s.initial);
+        }
     }
     #[test]
     fn restore_only_writes_validated_fields() {

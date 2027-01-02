@@ -187,7 +187,7 @@ impl ExchangeStage {
 pub enum B5ProbeOutcome {
     #[default]
     NotTested,
-    /// Verified B5 0.7.4 build `[2, 43, 2, 2, 23, 2]` where RGB streaming is allowed.
+    /// Verified B5 0.7.4 / 0.7.6 build `[2, 43, 2, 2, 23, 2]` where RGB streaming is allowed.
     Verified { version: [u8; 3], build: [u8; 6] },
     /// Known firmware version without RGB support (e.g. 0.7.3).
     UnsupportedVersion { version: [u8; 3], build: [u8; 6] },
@@ -220,7 +220,7 @@ impl B5ProbeOutcome {
     }
 
     pub fn lighting_allowed(self) -> bool {
-        matches!(self.version(), Some([0, 7, 4]))
+        matches!(self.version(), Some([0, 7, 4 | 6]))
     }
 
     pub fn format_english(self, include_build_bytes: bool) -> String {
@@ -625,7 +625,7 @@ pub fn parse_b5_response(report: &[u8]) -> B5ProbeOutcome {
     }
     let version = [data[5], data[6], data[7]];
     let build = [data[8], data[9], data[10], data[11], data[12], data[13]];
-    if version == [0, 7, 4] && build == [2, 43, 2, 2, 23, 2] {
+    if matches!(version, [0, 7, 4 | 6]) && build == [2, 43, 2, 2, 23, 2] {
         B5ProbeOutcome::Verified { version, build }
     } else if matches!(version, [0, 7, 1 | 3]) {
         B5ProbeOutcome::UnsupportedVersion { version, build }
@@ -1782,6 +1782,18 @@ mod tests {
                 build: [2, 43, 2, 2, 23, 2],
             }
         );
+
+        // 0.7.6 with the same build bytes is also verified for RGB
+        data[8] = 6;
+        let parsed_076 = parse_b5_response(&data);
+        assert_eq!(
+            parsed_076,
+            B5ProbeOutcome::Verified {
+                version: [0, 7, 6],
+                build: [2, 43, 2, 2, 23, 2],
+            }
+        );
+        assert!(parsed_076.lighting_allowed());
 
         // 0.7.3 is known unsupported for RGB
         data[8] = 3;
