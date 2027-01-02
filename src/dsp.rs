@@ -339,7 +339,7 @@ impl Session {
         let (size, matched) = graph(io)?;
         let layout = match (&id[1..4], matched) {
             ([0, 7, 1 | 3], Some(l)) if l == LAYOUT_073 => Some(l),
-            ([0, 7, 4], Some(l)) if l == LAYOUT_074 => Some(l),
+            ([0, 7, 4 | 6], Some(l)) if l == LAYOUT_074 => Some(l),
             _ => None,
         };
         let writable = layout.is_some();
@@ -530,7 +530,7 @@ mod tests {
                 panic!("unexpected write")
             }
         }
-        for minor in [1, 3, 4, 5] {
+        for minor in [1, 3, 4, 5, 6] {
             assert!(matches!(Session::inspect(&Unknown(minor)), Ok(Inspection::ReadOnly(_))));
         }
     }
@@ -612,13 +612,15 @@ mod tests {
     }
     #[test]
     fn layout_074_apply_and_restore_uses_shifted_nodes() {
-        let mut id074 = ID;
-        id074[3] = 4;
-        let (io, mut s) = fixture_for(id074, LAYOUT_074, 0);
-        let v = s.execute(&io, change()).unwrap();
-        assert!(v.muted && v.gate && v.mono && v.changed);
-        assert!(!s.execute(&io, Action::Restore).unwrap().changed);
-        assert_eq!(*io.values.borrow(), s.initial);
+        for minor in [4, 6] {
+            let mut id = ID;
+            id[3] = minor;
+            let (io, mut s) = fixture_for(id, LAYOUT_074, 0);
+            let v = s.execute(&io, change()).unwrap();
+            assert!(v.muted && v.gate && v.mono && v.changed);
+            assert!(!s.execute(&io, Action::Restore).unwrap().changed);
+            assert_eq!(*io.values.borrow(), s.initial);
+        }
     }
     #[test]
     fn restore_only_writes_validated_fields() {

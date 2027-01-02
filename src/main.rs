@@ -986,7 +986,7 @@ impl App {
                 if let Some([a, b, c]) = device.b5 {
                     ui.set_firmware(format!("B5 {a}.{b}.{c}").into());
                 }
-                if device.profile.is_am8() && device.b5 != Some([0, 7, 4]) && device.supported {
+                if device.profile.is_am8() && !matches!(device.b5, Some([0, 7, 4 | 6])) && device.supported {
                     ui.set_has_custom_light(false);
                     if matches!(ui.get_page(), 0..=2) {
                         ui.set_page(5);
