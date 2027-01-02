@@ -115,21 +115,25 @@ trait Port {
 
 impl Port for HidDevice {
     fn query(&self, op: u8, payload: &[u8], seq: Option<u8>) -> Result<Vec<u8>> {
-        self.send_output_report(&packet(op, payload))
-            .map_err(|_| format!("SET_REPORT failed at 0x{op:02X}"))?;
-        for _ in 0..12 {
-            thread::sleep(Duration::from_millis(25));
-            let mut raw = [0; 257];
-            let n = self
-                .get_input_report(&mut raw)
-                .map_err(|_| format!("GET_REPORT failed at 0x{op:02X}"))?;
-            if let Some(b) = reply(&raw[..n], op) {
-                if op == 0x80
-                    && (b.first() != Some(&seq.unwrap_or(0)) || (seq.unwrap_or(0) == 0 && b.get(3) != payload.first()))
-                {
-                    continue;
+        let pkt = packet(op, payload);
+        for _ in 0..3 {
+            self.send_output_report(&pkt)
+                .map_err(|_| format!("SET_REPORT failed at 0x{op:02X}"))?;
+            for _ in 0..6 {
+                thread::sleep(Duration::from_millis(25));
+                let mut raw = [0; 257];
+                let n = self
+                    .get_input_report(&mut raw)
+                    .map_err(|_| format!("GET_REPORT failed at 0x{op:02X}"))?;
+                if let Some(b) = reply(&raw[..n], op) {
+                    if op == 0x80
+                        && (b.first() != Some(&seq.unwrap_or(0))
+                            || (seq.unwrap_or(0) == 0 && b.get(3) != payload.first()))
+                    {
+                        continue;
+                    }
+                    return Ok(b.to_vec());
                 }
-                return Ok(b.to_vec());
             }
         }
         Err(format!("Missing or stale ACP reply at 0x{op:02X}"))
@@ -289,7 +293,7 @@ fn blocks(io: &impl Port, layout: Layout) -> Result<Blocks> {
     ])
 }
 
-fn replace(io: &impl Port, op: u8, kind: NodeKind, was: &[i16], next: &[i16]) -> Result<()> {
+fn replace(io: &impl Port, layout: Layout, op: u8, kind: NodeKind, was: &[i16], next: &[i16]) -> Result<()> {
     if kind == NodeKind::Dac {
         if was[7] != next[7] {
             io.set(op, 7, next[7])?;
@@ -299,18 +303,37 @@ fn replace(io: &impl Port, op: u8, kind: NodeKind, was: &[i16], next: &[i16]) ->
         }
         return Ok(());
     }
-    let bypass = matches!(kind, NodeKind::Eq | NodeKind::Phones | NodeKind::Gate)
+    let bypass = layout == LAYOUT_073
+        && matches!(kind, NodeKind::Eq | NodeKind::Phones | NodeKind::Gate)
         && was[0] == 1
         && was[1..] != next[1..];
+    let enable_first = layout == LAYOUT_074
+        && matches!(kind, NodeKind::Eq | NodeKind::Phones)
+        && was[0] == 0
+        && next[0] == 1;
+    let mut after_enable = None;
     if bypass {
         io.set(op, 0, 0)?;
+    } else if enable_first {
+        // On 0.7.4 / 0.7.6, toggling EQ enable 0 -> 1 resets band parameters to defaults,
+        // so enable first and write every field that differs from the reset state.
+        io.set(op, 0, 1)?;
+        after_enable = Some(block(io, op, kind)?);
     }
+    let base = after_enable.as_deref().unwrap_or(was);
     for i in 1..next.len() {
-        if was[i] != next[i] {
+        if base[i] != next[i] {
             io.set(op, i, next[i])?;
         }
     }
-    if (if bypass { 0 } else { was[0] }) != next[0] {
+    let enabled_now = if bypass {
+        0
+    } else if enable_first {
+        1
+    } else {
+        was[0]
+    };
+    if enabled_now != next[0] {
         io.set(op, 0, next[0])?;
     }
     if block(io, op, kind)? != next {
@@ -439,13 +462,13 @@ impl Session {
                 continue;
             }
             touched.push(i);
-            if let Err(why) = replace(io, node, kind, &before[i], &next[i]) {
+            if let Err(why) = replace(io, self.layout, node, kind, &before[i], &next[i]) {
                 let mut recovered = identity(io).ok().as_ref() == Some(&self.id);
                 if recovered {
                     for &j in touched.iter().rev() {
                         let op = nodes[j];
                         let k = KINDS[j];
-                        let result = block(io, op, k).and_then(|now| replace(io, op, k, &now, &before[j]));
+                        let result = block(io, op, k).and_then(|now| replace(io, self.layout, op, k, &now, &before[j]));
                         if result.is_err() {
                             recovered = false;
                         }
@@ -618,6 +641,16 @@ mod tests {
             let (io, mut s) = fixture_for(id, LAYOUT_074, 0);
             let v = s.execute(&io, change()).unwrap();
             assert!(v.muted && v.gate && v.mono && v.changed);
+            let pt = EqPoint {
+                frequency_hz: 120,
+                filter_type: 4,
+                q: 1.0,
+                gain_db: 0.0,
+            };
+            let v2 = s
+                .execute(&io, Action::Equalizer(EqChannel::Microphone, vec![pt.clone()]))
+                .unwrap();
+            assert_eq!(v2.mic, vec![pt]);
             assert!(!s.execute(&io, Action::Restore).unwrap().changed);
             assert_eq!(*io.values.borrow(), s.initial);
         }
